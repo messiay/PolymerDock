@@ -1,11 +1,10 @@
 docking:
-  engine: gnina          # 'gnina' or 'vina' as fallback
+  engine: vina          # 'gnina' or 'vina' as fallback
   anchor_length: 3       # number of monomers in the anchor fragment
   vina_exhaustiveness: 8        # local development (your RTX 3050 handles this)
   vina_exhaustiveness_colab: 4  # colab only — note in README
-  vina_exhaustiveness_pub: 16   # use this for final benchmark runs
   random_seed: 42
-  num_modes: 32
+  num_modes: 12
   box_padding: 10.0      # angstroms around active site
   box_padding_retry: 5.0 # added on retry if dock fails
 scoring:
@@ -22,10 +21,25 @@ md:
   minimization_steps: 500
   equilibration_nvt_ps: 100    # NVT equilibration duration in picoseconds
   equilibration_npt_ps: 100    # NPT equilibration duration in picoseconds
-  production_ns: 10            # 10 nanosecond production run (per document spec)
+  production_ns: 0.1            # 0.1 nanosecond production run (quick test)
   water_model: TIP3P
   solvation_padding_A: 10.0   # water box padding in angstroms
+  validate_top_n: 1            # number of top-ranked poses to run MD on (increase for broader validation)
 paths:
   gnina_binary: /usr/bin/gnina
-  vina_binary: /usr/bin/vina
+  vina_binary: C:/Users/arjun/Downloads/vina.exe
   output_dir: ./results
+
+mechanism_params:
+  serine_hydrolase:
+    optimal_distance: 3.2
+    cutoff_distance: 4.5
+    attack_angle_min: 90
+    attack_angle_max: 120
+    reference: 'Hedstrom 2002 Chem Rev'
+  glycoside_hydrolase:
+    optimal_distance: 3.0
+    cutoff_distance: 3.5
+    attack_angle_min: 95
+    attack_angle_max: 115
+    reference: 'Davies and Henrissat 1995 Structure'

@@ -13,6 +13,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), 'src')))
 from src.builder import build_polymer, get_active_site_center, validate_input_structure
 from src.docking import dock_anchor
 from src.grower import grow_polymer
+from src.optimizer import local_grid_optimize
 from src.scanner import scan_catalytic_viability
 from src.scorer import score_binding
 from src.validator import run_md_simulation, analyze_trajectory, OPENMM_AVAILABLE, OPENMM_ERROR
@@ -116,12 +117,14 @@ def main():
         
     # Download PDB if missing
     os.makedirs("data", exist_ok=True)
-    pdb_file = f"data/{enzyme_data['pdb_id'].lower()}.pdb"
-    if not os.path.exists(pdb_file):
-        print(f"Enzyme structure {pdb_file} not found. Downloading from RCSB...")
-        urllib.request.urlretrieve(f"https://files.rcsb.org/download/{enzyme_data['pdb_id']}.pdb", pdb_file)
+    raw_pdb_file = f"data/{enzyme_data['pdb_id'].lower()}.pdb"
+    if not os.path.exists(raw_pdb_file):
+        print(f"Enzyme structure {raw_pdb_file} not found. Downloading from RCSB...")
+        urllib.request.urlretrieve(f"https://files.rcsb.org/download/{enzyme_data['pdb_id']}.pdb", raw_pdb_file)
         print("Downloaded PDB successfully.")
         
+    from src.propka_utils import correct_protonation_states
+    pdb_file = correct_protonation_states(raw_pdb_file, ph=7.0, output_dir="results")
     center = get_active_site_center(pdb_file, enzyme_data['catalytic_residues'])
     print(f"Active site center: [{center[0]:.2f}, {center[1]:.2f}, {center[2]:.2f}]")
     
@@ -170,7 +173,9 @@ def main():
             
         if grown is not None:
             print(f" OK: Growth succeeded ({grown.GetNumAtoms()} atoms)")
-            grown_poses.append((i+1, grown))
+            print(f"    Optimizing pose geometry via local grid search...")
+            optimized_grown = local_grid_optimize(grown, pdb_file, enzyme_data, config)
+            grown_poses.append((i+1, optimized_grown))
         else:
             print(" FAIL: Growth failed (unresolvable clashes)")
             
@@ -185,6 +190,7 @@ def main():
     # ===============================================================
     print("\n--- PHASE 3: Catalytic Geometry Filter & MM-GBSA Scoring ---")
     passing_poses = []
+    all_evaluated_poses = []
     
     for pose_num, grown_mol in grown_poses:
         ligand_pdb = f"results/grown_pose_{pose_num}.pdb"
@@ -199,24 +205,33 @@ def main():
         if 'catalytic_cutoff_override' in enzyme_data:
             cutoff = enzyme_data['catalytic_cutoff_override']
             
+        score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
+        pose_entry = {
+            'pose_num': pose_num,
+            'grown_mol': grown_mol,
+            'ligand_pdb': ligand_pdb,
+            'complex_pdb': complex_pdb,
+            'distance': distance,
+            'score_data': score_data
+        }
+        all_evaluated_poses.append(pose_entry)
+
         if verdict == 'PASS':
-            print(f"  Pose {pose_num}: PASS (distance {distance:.1f}A < {cutoff:.1f}A)")
-            score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
+            print(f"  Pose {pose_num}: PASS (distance {distance:.2f}A < {cutoff:.2f}A)")
             print(f"            Score: {score_data['final_score']:.2f} kcal/mol (SASA: {score_data['buried_sasa']:.1f} A**2)")
-            passing_poses.append({
-                'pose_num': pose_num,
-                'grown_mol': grown_mol,
-                'ligand_pdb': ligand_pdb,
-                'complex_pdb': complex_pdb,
-                'distance': distance,
-                'score_data': score_data
-            })
+            passing_poses.append(pose_entry)
         else:
-            print(f"  Pose {pose_num}: REJECTED (distance {distance:.1f}A > {cutoff:.1f}A)")
+            print(f"  Pose {pose_num}: REJECTED (distance {distance:.2f}A > {cutoff:.2f}A) | Score: {score_data['final_score']:.2f} kcal/mol")
             
     if not passing_poses:
-        print("Error: No poses passed the catalytic geometry filter.")
-        sys.exit(1)
+        print(f"\n[WARN] No poses passed the strict catalytic filter of {cutoff:.1f}A.")
+        print("Activating Dynamic Fallback (Induced-Fit MD Mode)...")
+        # Rank by composite score: energy + 100 * distance
+        all_evaluated_poses.sort(key=lambda p: p['score_data']['final_score'] + 100.0 * p['distance'])
+        best_fallback = all_evaluated_poses[0]
+        print(f"Selected Pose #{best_fallback['pose_num']} as fallback for induced-fit MD refinement:")
+        print(f"  Distance: {best_fallback['distance']:.2f}A | Score: {best_fallback['score_data']['final_score']:.2f} kcal/mol")
+        passing_poses.append(best_fallback)
         
     # Rank by binding energy
     passing_poses.sort(key=lambda p: p['score_data']['final_score'])
@@ -233,19 +248,22 @@ def main():
         print(f"   Detailed Import Error: {OPENMM_ERROR}")
         print("   Falling back to generating Mock DCD trajectories for verification.")
         
-    # Validate top pose(s)
-    n_to_validate = min(1, len(passing_poses))
+    # Validate top N poses (configurable via md.validate_top_n, default 1)
+    n_to_validate = min(
+        config.get('md', {}).get('validate_top_n', 1),
+        len(passing_poses)
+    )
     for rank in range(n_to_validate):
         p = passing_poses[rank]
         print(f"\nRunning MD simulation on Rank {rank+1} (Pose {p['pose_num']})...")
-        traj_dcd, is_mock = run_md_simulation(p['complex_pdb'], p['ligand_pdb'], config, quick_test=quick_test)
+        traj_dcd, is_mock, solvated_pdb = run_md_simulation(p['complex_pdb'], p['ligand_pdb'], config, quick_test=quick_test)
         
         if is_mock:
             print("[WARN] OpenMM failed or was unavailable; generated MOCK trajectory.")
         else:
             print("[OK] Real OpenMM simulation completed successfully!")
             
-        md_analysis = analyze_trajectory(traj_dcd, p['complex_pdb'], config, ligand_resname='UNL', enzyme_data=enzyme_data)
+        md_analysis = analyze_trajectory(traj_dcd, p['complex_pdb'], config, ligand_resname='UNL', enzyme_data=enzyme_data, solvated_pdb=solvated_pdb)
         print(f"MD Verdict: {md_analysis['verdict']}")
         print(f"  Average Ligand RMSD: {md_analysis['avg_rmsd']:.2f}A")
         print(f"  Average Catalytic Attack Distance: {md_analysis['avg_distance']:.2f}A")
@@ -253,7 +271,7 @@ def main():
         # Trajectory-averaged MM-GBSA
         if os.path.exists(traj_dcd):
             try:
-                traj_score = score_binding(p['complex_pdb'], trajectory_dcd=traj_dcd, ligand_resname='UNL', config=config)
+                traj_score = score_binding(p['complex_pdb'], trajectory_dcd=traj_dcd, ligand_resname='UNL', config=config, solvated_pdb=solvated_pdb)
                 print(f"  Trajectory-averaged Binding Score: {traj_score['final_score']:.2f} kcal/mol")
             except Exception as e:
                 print(f"  Trajectory-averaged scoring failed: {e}")

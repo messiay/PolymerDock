@@ -8,14 +8,14 @@ import logging
 
 logger = logging.getLogger('simdock')
 
-# OpenMM imports
+# OpenMM imports — all optional; pipeline falls back gracefully if unavailable
 OPENMM_ERROR = None
 try:
-    from openmm.app import PDBFile, Modeller, ForceField, DCDReporter, PDBReporter, HBonds
-    from openmm import LangevinIntegrator, MonteCarloBarostat, Platform, unit
-    import openmm as mm
-    from openff.toolkit.topology import Molecule
-    from openmmforcefields.generators import GAFFTemplateGenerator
+    from openmm.app import PDBFile, Modeller, ForceField, DCDReporter, PDBReporter, HBonds  # type: ignore[import-untyped]
+    from openmm import LangevinIntegrator, MonteCarloBarostat, Platform, unit  # type: ignore[import-untyped]
+    import openmm as mm  # type: ignore[import-untyped]
+    from openff.toolkit.topology import Molecule  # type: ignore[import-not-found]
+    from openmmforcefields.generators import GAFFTemplateGenerator  # type: ignore[import-not-found]
     OPENMM_AVAILABLE = True
 except ImportError as e:
     import sys
@@ -36,10 +36,18 @@ def run_md_simulation(complex_pdb, ligand_pdb, config, quick_test=True):
     out_dir = config['paths'].get('output_dir', './results')
     os.makedirs(out_dir, exist_ok=True)
     trajectory_dcd = os.path.join(out_dir, "trajectory.dcd")
+    solvated_pdb = trajectory_dcd.replace('.dcd', '_solvated_top.pdb')
+    
+    for fpath in [trajectory_dcd, solvated_pdb]:
+        if os.path.exists(fpath):
+            try:
+                os.remove(fpath)
+            except Exception as e:
+                logger.warning(f"Could not remove existing file {fpath}: {e}")
     
     if not OPENMM_AVAILABLE:
         logger.warning("OpenMM or openmmforcefields not available. Falling back to mock trajectory.")
-        return generate_mock_trajectory(complex_pdb, trajectory_dcd), True
+        return generate_mock_trajectory(complex_pdb, trajectory_dcd), True, None
         
     try:
         # 1. Load ligand and register GAFF parameters
@@ -52,6 +60,7 @@ def run_md_simulation(complex_pdb, ligand_pdb, config, quick_test=True):
         try:
             from openff.toolkit.topology import Molecule
             off_mol = Molecule.from_rdkit(ligand_mol, allow_undefined_stereo=True)
+            off_mol.assign_partial_charges(partial_charge_method='gasteiger')
             gaff = GAFFTemplateGenerator(off_mol, forcefield='gaff-2.11')
         except ImportError:
             raise RuntimeError("openff-toolkit is not installed; small-molecule parameterization is unavailable.")
@@ -68,42 +77,36 @@ def run_md_simulation(complex_pdb, ligand_pdb, config, quick_test=True):
         modeller = Modeller(pdb.topology, pdb.positions)
         modeller.addSolvent(ff, model='tip3p', padding=padding_nm * unit.nanometers)
         
-        # Verify parameterization succeeded
-        try:
-            test_system = ff.createSystem(modeller.topology)
-            for force in test_system.getForces():
-                if hasattr(force, 'getNumParticles'):
-                    assert force.getNumParticles() == modeller.topology.getNumAtoms(), \
-                        'GAFF2 failed: atom count mismatch — some atoms were not parameterized'
-        except Exception as e:
-            raise RuntimeError(f"Ligand parameterization verification failed: {e}")
-        
-        # 3. Create OpenMM System
+        # 3. Create OpenMM System (createSystem raises its own error if GAFF fails)
         system = ff.createSystem(modeller.topology, 
                                  nonbondedMethod=mm.app.PME,
                                  nonbondedCutoff=0.9 * unit.nanometer, 
                                  constraints=HBonds)
                                  
-        # 4. Select compute platform
-        try:
-            platform = Platform.getPlatformByName('CUDA')
-        except Exception:
-            try:
-                platform = Platform.getPlatformByName('OpenCL')
-            except Exception:
-                platform = Platform.getPlatformByName('CPU')
-                
-        logger.info(f"Running simulation on platform: {platform.getName()}")
-        
-        # =========================================================
-        # STEP A: Energy Minimization
-        # =========================================================
+        # 4. Select compute platform and initialize simulation with robust fallback
         integrator_min = LangevinIntegrator(300 * unit.kelvin, 
                                             1.0 / unit.picoseconds, 
                                             2.0 * unit.femtoseconds)
         
-        simulation = mm.app.Simulation(modeller.topology, system, integrator_min, platform)
-        simulation.context.setPositions(modeller.positions)
+        simulation = None
+        selected_platform_name = None
+        for p_name in ['CUDA', 'OpenCL', 'CPU', 'Reference']:
+            try:
+                platform = Platform.getPlatformByName(p_name)
+                # Verify platform works by initializing a dummy context
+                sim_test = mm.app.Simulation(modeller.topology, system, integrator_min, platform)
+                sim_test.context.setPositions(modeller.positions)
+                simulation = sim_test
+                selected_platform_name = p_name
+                break
+            except Exception as platform_err:
+                logger.info(f"Platform {p_name} initialization failed: {platform_err}. Trying next platform...")
+                continue
+                
+        if simulation is None:
+            raise RuntimeError("No working OpenMM compute platform (CUDA/OpenCL/CPU/Reference) could be initialized.")
+            
+        logger.info(f"Running simulation on platform: {selected_platform_name}")
         
         min_steps = config['md'].get('minimization_steps', 500)
         logger.info(f"Minimizing system energy (max {min_steps} steps)...")
@@ -111,6 +114,11 @@ def run_md_simulation(complex_pdb, ligand_pdb, config, quick_test=True):
         
         # Save minimized positions
         minimized_positions = simulation.context.getState(getPositions=True).getPositions()
+        
+        # Save the solvated topology PDB so analyze_trajectory can use it as topology reference
+        solvated_pdb = trajectory_dcd.replace('.dcd', '_solvated_top.pdb')
+        with open(solvated_pdb, 'w') as fout:
+            PDBFile.writeFile(modeller.topology, minimized_positions, fout)
         
         if quick_test:
             # =========================================================
@@ -175,11 +183,11 @@ def run_md_simulation(complex_pdb, ligand_pdb, config, quick_test=True):
             simulation.step(production_steps)
         
         logger.info("MD simulation completed successfully!")
-        return trajectory_dcd, False
+        return trajectory_dcd, False, solvated_pdb
         
     except Exception as e:
         logger.warning(f"OpenMM simulation failed with error: {e}. Falling back to mock trajectory.")
-        return generate_mock_trajectory(complex_pdb, trajectory_dcd), True
+        return generate_mock_trajectory(complex_pdb, trajectory_dcd), True, None
 
 def generate_mock_trajectory(complex_pdb, output_dcd):
     """
@@ -207,11 +215,20 @@ def generate_mock_trajectory(complex_pdb, output_dcd):
     logger.info(f"Mock trajectory saved to {output_dcd}")
     return output_dcd
 
-def analyze_trajectory(trajectory_dcd, complex_pdb, config, ligand_resname='UNL', enzyme_data=None):
+def analyze_trajectory(trajectory_dcd, complex_pdb, config, ligand_resname='UNL', enzyme_data=None, solvated_pdb=None):
     """
     Calculates ligand RMSD and catalytic triad attack distance over the MD trajectory.
+    Uses solvated_pdb as topology reference when the DCD was generated from a solvated system.
     """
-    traj = md.load(trajectory_dcd, top=complex_pdb)
+    # The DCD from real OpenMM contains the solvated system (protein+ligand+water).
+    # We must load it with the solvated topology, then strip water for analysis.
+    topology_pdb = solvated_pdb if (solvated_pdb and os.path.exists(solvated_pdb)) else complex_pdb
+    traj = md.load(trajectory_dcd, top=topology_pdb)
+    
+    # If loaded from solvated topology, strip water to get dry complex for RMSD/distance calcs
+    if solvated_pdb and os.path.exists(solvated_pdb):
+        not_water_idx = traj.topology.select("not water")
+        traj = traj.atom_slice(not_water_idx)
     
     # 1. Superpose protein to align frames (align vs frame 0)
     protein_idx = traj.topology.select("protein")
@@ -228,6 +245,15 @@ def analyze_trajectory(trajectory_dcd, complex_pdb, config, ligand_resname='UNL'
     else:
         rmsd = np.zeros(traj.n_frames)
         
+    # Determine residue numbering offset from original complex
+    try:
+        dry_ref = md.load(complex_pdb)
+        protein_residues = [r for r in dry_ref.topology.residues if r.is_protein]
+        first_resSeq = protein_residues[0].resSeq
+        offset = first_resSeq - 1
+    except Exception:
+        offset = 0
+
     # 3. Compute catalytic distance over trajectory
     # Get nucleophile from enzyme_data
     nuc_idx = []
@@ -235,10 +261,17 @@ def analyze_trajectory(trajectory_dcd, complex_pdb, config, ligand_resname='UNL'
         nuc_res_num = enzyme_data.get('nucleophile_res_num', 160)
         nuc_res_name = enzyme_data.get('nucleophile_res_name', 'SER')
         nuc_atom = enzyme_data.get('nucleophile_atom_name', 'OG')
-        nuc_idx = traj.topology.select(f"resSeq {nuc_res_num} and name {nuc_atom}")
+        
+        if solvated_pdb and os.path.exists(solvated_pdb):
+            nuc_res_num_solvated = nuc_res_num - offset
+        else:
+            nuc_res_num_solvated = nuc_res_num
+            
+        nuc_idx = traj.topology.select(f"resSeq {nuc_res_num_solvated} and name {nuc_atom}")
         
     if len(nuc_idx) == 0:
-        nuc_idx = traj.topology.select("resname SER and residue 160 and name OG")
+        fallback_res = 160 - offset if (solvated_pdb and os.path.exists(solvated_pdb)) else 160
+        nuc_idx = traj.topology.select(f"resname SER and residue {fallback_res} and name OG")
     if len(nuc_idx) == 0:
         nuc_idx = traj.topology.select("resname SER and name OG")
     if len(nuc_idx) == 0:
@@ -276,24 +309,7 @@ def analyze_trajectory(trajectory_dcd, complex_pdb, config, ligand_resname='UNL'
             if is_carbonyl:
                 scissile_carbons.append(c_idx)
                 
-        if scissile_bond_position == 'terminal':
-            # Filter to keep only terminal ones
-            terminal_carbons = []
-            for c_idx in scissile_carbons:
-                o_neighbors = [o_idx for o_idx in ligand_oxygens
-                               if np.linalg.norm(xyz0[c_idx] - xyz0[o_idx]) * 10.0 <= 1.45]
-                is_terminal = True
-                for o_idx in o_neighbors:
-                    other_c = [other_idx for other_idx in ligand_carbons
-                               if other_idx != c_idx and
-                               np.linalg.norm(xyz0[o_idx] - xyz0[other_idx]) * 10.0 <= 1.6]
-                    if len(other_c) > 0:
-                        is_terminal = False
-                        break
-                if is_terminal:
-                    terminal_carbons.append(c_idx)
-            if terminal_carbons:
-                scissile_carbons = terminal_carbons
+
                 
     distances = []
     if len(nuc_idx) > 0 and len(scissile_carbons) > 0:

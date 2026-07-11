@@ -21,7 +21,8 @@ def test_phase3():
     from src.utils import save_complex
     from rdkit import Chem
 
-    enzyme_pdb = "data/5xjh.pdb"
+    from src.propka_utils import correct_protonation_states
+    enzyme_pdb = correct_protonation_states("data/5xjh.pdb", ph=7.0, output_dir="results")
     ligand_pdb = "results/grown_poly.pdb"
     complex_pdb = "results/complex.pdb"
     

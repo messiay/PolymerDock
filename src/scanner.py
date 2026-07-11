@@ -100,24 +100,13 @@ def scan_catalytic_viability(complex_pdb, enzyme_data, config):
             if is_carbonyl:
                 scissile_carbons.append(c_atom)
                 
-        if scissile_bond_position == 'terminal':
-            # Filter to keep only terminal ones (none of its bonded oxygens are linked to other carbons)
-            terminal_carbons = []
-            for c_atom in scissile_carbons:
-                o_neighbors = [o_atom for o_atom in oxygens
-                               if (c_atom.get_vector() - o_atom.get_vector()).norm() <= 1.45]
-                is_terminal = True
-                for o_atom in o_neighbors:
-                    other_c = [other_c_atom for other_c_atom in carbons
-                               if other_c_atom != c_atom and
-                               (o_atom.get_vector() - other_c_atom.get_vector()).norm() <= 1.6]
-                    if len(other_c) > 0:
-                        is_terminal = False
-                        break
-                if is_terminal:
-                    terminal_carbons.append(c_atom)
-            if terminal_carbons:
-                scissile_carbons = terminal_carbons
+        # Note: for multi-monomer polymers every repeating-unit carbonyl is
+        # a potential scissile bond.  We intentionally do NOT restrict to
+        # "terminal" carbons — the min-distance step below picks the one
+        # actually closest to the nucleophile (usually the interior one that
+        # was docked into the active site).
+        # The old terminal-only filter was discarding interior scissile carbons
+        # and causing inflated attack distances.
                 
     if not scissile_carbons:
         raise ValueError(f"No scissile carbons of type '{scissile_bond_type}' detected in the polymer ligand.")
@@ -132,10 +121,13 @@ def scan_catalytic_viability(complex_pdb, enzyme_data, config):
                 min_dist = dist
                 best_c_atom = c_atom
             
-    # Check if there is a catalytic cutoff override in enzyme_data
-    cutoff = config['filters'].get('catalytic_cutoff', 4.5)
-    if enzyme_data and 'catalytic_cutoff_override' in enzyme_data:
-        cutoff = enzyme_data['catalytic_cutoff_override']
+    # Check mechanism parameters if present
+    mechanism = enzyme_data.get('mechanism', 'serine_hydrolase') if enzyme_data else 'serine_hydrolase'
+    mech_params = config.get('mechanism_params', {}).get(mechanism, {})
+    
+    cutoff = mech_params.get('cutoff_distance',
+             enzyme_data.get('catalytic_cutoff_override',
+             config['filters'].get('catalytic_cutoff', 4.5))) if enzyme_data else config['filters'].get('catalytic_cutoff', 4.5)
         
     verdict = 'PASS' if min_dist < cutoff else 'FAIL'
     

@@ -662,7 +662,7 @@ export default function App() {
                   </div>
 
                   {/* Quantitative metrics grid */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
                     <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
                       <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>MM-GBSA Energy</span>
                       <span className="font-outfit" style={{ fontSize: '1.2rem', fontWeight: '800', color: '#a78bfa' }}>
@@ -678,6 +678,13 @@ export default function App() {
                     </div>
 
                     <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
+                      <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>Processivity Score</span>
+                      <span className="font-outfit" style={{ fontSize: '1.2rem', fontWeight: '800', color: '#ec4899' }}>
+                        {results.processivity_score ?? 0} <span style={{ fontSize: '0.75rem', fontWeight: 'normal' }}>sites</span>
+                      </span>
+                    </div>
+
+                    <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
                       <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>Avg Attack Distance</span>
                       <span className="font-outfit" style={{ fontSize: '1.2rem', fontWeight: '800', color: '#10b981' }}>
                         {results.avg_distance.toFixed(2)} <span style={{ fontSize: '0.75rem', fontWeight: 'normal' }}>Å</span>
@@ -688,6 +695,18 @@ export default function App() {
                       <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>Avg Ligand RMSD</span>
                       <span className="font-outfit" style={{ fontSize: '1.2rem', fontWeight: '800', color: '#f59e0b' }}>
                         {results.avg_rmsd.toFixed(2)} <span style={{ fontSize: '0.75rem', fontWeight: 'normal' }}>Å</span>
+                      </span>
+                    </div>
+
+                    <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
+                      <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>Final Outcome</span>
+                      <span className="font-outfit" style={{
+                        fontSize: '1.15rem',
+                        fontWeight: '800',
+                        color: (results.attack_distance < 4.5 && results.md_verdict === 'STABLE') ? '#10b981' : '#ef4444',
+                        textShadow: (results.attack_distance < 4.5 && results.md_verdict === 'STABLE') ? '0 0 8px rgba(16, 185, 129, 0.4)' : '0 0 8px rgba(239, 68, 68, 0.4)'
+                      }}>
+                        {(results.attack_distance < 4.5 && results.md_verdict === 'STABLE') ? 'REACTIVE' : 'INERT'}
                       </span>
                     </div>
                   </div>

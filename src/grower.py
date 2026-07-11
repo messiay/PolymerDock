@@ -1,11 +1,17 @@
 import numpy as np
-from rdkit import Chem
+from rdkit import Chem, rdBase
 from rdkit.Chem import AllChem
 from Bio.PDB import PDBParser
 import os
 import logging
 
+# Suppress the high-volume "Molecule does not have explicit Hs" UFF warning —
+# we intentionally work with heavy-atom-only mols during growth; AddHs is done
+# only at the final validation stage.
+rdBase.DisableLog('rdApp.warning')
+
 logger = logging.getLogger('simdock')
+
 
 def get_enzyme_coords(enzyme_pdb):
     """
@@ -81,7 +87,14 @@ def find_active_tail(mol, linkage_type='ester'):
     # Fallback to the last atom
     return mol.GetNumAtoms() - 1
 
-def attach_at_angle(current_mol, monomer_mol, angle, tail_idx, head_idx):
+# Standard equilibrium bond lengths for each linkage type (Angstroms)
+LINKAGE_BOND_LENGTHS = {
+    'ester':      1.43,  # O-C(=O) single bond
+    'amide':      1.34,  # N-C(=O) single bond (partial double-bond character)
+    'glycosidic': 1.43,  # O-C glycosidic single bond
+}
+
+def attach_at_angle(current_mol, monomer_mol, angle, tail_idx, head_idx, linkage_type='ester'):
     """
     Attaches monomer_mol to current_mol at a specified torsion angle around the new bond,
     and performs a local UFF minimization to relax connection bond lengths and angles.
@@ -114,8 +127,8 @@ def attach_at_angle(current_mol, monomer_mol, angle, tail_idx, head_idx):
     else:
         u = v / norm_v
         
-    # Standard ester O-C bond length is ~1.43 A
-    d = 1.43
+    # Use the correct equilibrium bond length for the linkage type
+    d = LINKAGE_BOND_LENGTHS.get(linkage_type, 1.43)
     P_head_new = P_tail + d * u
     
     # 2. Translate monomer to align head with P_head_new
@@ -163,6 +176,7 @@ def attach_at_angle(current_mol, monomer_mol, angle, tail_idx, head_idx):
     try:
         mol_opt = Chem.Mol(candidate)
         mol_opt.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(mol_opt)
         ff = AllChem.UFFGetMoleculeForceField(mol_opt)
         if ff:
             # Freeze the entire parent polymer (indices 0 to n1-1)
@@ -225,6 +239,7 @@ def score_energy(candidate_mol):
     try:
         mol_copy = Chem.Mol(candidate_mol)
         mol_copy.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(mol_copy)
         ff = AllChem.UFFGetMoleculeForceField(mol_copy)
         if ff:
             return ff.CalcEnergy()
@@ -237,6 +252,7 @@ def optimize_hydrogens(mol):
     Optimizes only the hydrogen atom positions using UFF while freezing heavy atoms.
     """
     try:
+        Chem.FastFindRings(mol)
         ff = AllChem.UFFGetMoleculeForceField(mol)
         if ff:
             for i in range(mol.GetNumAtoms()):
@@ -282,7 +298,8 @@ def grow_polymer(anchor_pose, monomer_smiles, chain_length, enzyme_pdb, config, 
         new_atoms_range = range(n_current, n_current + num_monomer_atoms)
         
         for angle in angles:
-            candidate = attach_at_angle(current, monomer_3d, angle, active_tail, monomer_head_idx)
+            candidate = attach_at_angle(current, monomer_3d, angle, active_tail, monomer_head_idx,
+                                        linkage_type=linkage_type)
             if candidate is not None:
                 if not check_clash(candidate, new_atoms_range, enzyme_coords, config):
                     energy = score_energy(candidate)
@@ -295,6 +312,10 @@ def grow_polymer(anchor_pose, monomer_smiles, chain_length, enzyme_pdb, config, 
         current = min(candidates, key=lambda x: x[1])[0]
         
     # 4. Final sanitization and hydrogen restoration
+    # Clean up any remaining radical electrons to prevent valency issues/implicit Hs
+    for atom in current.GetAtoms():
+        atom.SetNumRadicalElectrons(0)
+        
     Chem.SanitizeMol(current)
     current = Chem.AddHs(current, addCoords=True)
     # Relax only the hydrogens to preserve coordinates of the clash-free heavy skeleton
@@ -329,8 +350,14 @@ def validate_final_hydrogens(mol, enzyme_coords, num_anchor_heavy, threshold=1.2
         h_coords = np.array([conf.GetAtomPosition(i) for i in h_indices])
         dists = np.linalg.norm(
             h_coords[:, np.newaxis, :] - enzyme_coords[np.newaxis, :, :], axis=2)
-        clashes = dists[dists < threshold]
-        if len(clashes) > 0:
-            logger.warning(f"Detected {len(clashes)} minor hydrogen clashes (min dist: {np.min(dists):.2f} A) with the enzyme. "
+        
+        severe = dists[dists < 0.8]
+        if len(severe) > 0:
+            logger.warning(f"Detected {len(severe)} SEVERE hydrogen clashes < 0.8A with the enzyme. "
+                           f"These will be resolved dynamically during OpenMM energy minimization in Phase 4.")
+            
+        minor = dists[(dists >= 0.8) & (dists < threshold)]
+        if len(minor) > 0:
+            logger.warning(f"Detected {len(minor)} minor hydrogen clashes (min dist: {np.min(dists):.2f} A) with the enzyme. "
                            f"These will be resolved dynamically during OpenMM energy minimization in Phase 4.")
     return True

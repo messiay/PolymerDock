@@ -13,7 +13,7 @@
   },
   "Cutinase": {
     "pdb_id": "3GBS",
-    "description": "Cutinase from Aspergillus oryzae — PET hydrolysis",
+    "description": "Cutinase from Fusarium solani pisi — polyester hydrolysis",
     "catalytic_residues": { "SER": 126, "HIS": 194, "ASP": 181 },
     "nucleophile_res_num": 126,
     "nucleophile_res_name": "SER",
@@ -50,14 +50,14 @@
   "Amylase": {
     "pdb_id": "1HNY",
     "description": "Human pancreatic alpha-amylase — starch degradation",
-    "catalytic_residues": { "ASP": 197, "GLU": 233, "ASP": 300 },
+    "catalytic_residues": { "ASP_197": 197, "GLU": 233, "ASP_300": 300 },
     "nucleophile_res_num": 197,
     "nucleophile_res_name": "ASP",
     "nucleophile_atom_name": "OD1",
     "mechanism": "glycoside_hydrolase",
     "scissile_bond_type": "glycosidic_carbon",
     "scissile_bond_position": "any",
-    "catalytic_cutoff_override": 4.5
+    "catalytic_cutoff_override": 3.5
   },
   "Cellulase_Cel48F": {
     "pdb_id": "1FAE",
@@ -69,6 +69,6 @@
     "mechanism": "glycoside_hydrolase",
     "scissile_bond_type": "glycosidic_carbon",
     "scissile_bond_position": "any",
-    "catalytic_cutoff_override": 4.5
+    "catalytic_cutoff_override": 3.5
   }
 }

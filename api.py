@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from src.builder import build_polymer, get_active_site_center, validate_input_structure
 from src.docking import dock_anchor
 from src.grower import grow_polymer
+from src.optimizer import local_grid_optimize
 from src.scanner import scan_catalytic_viability
 from src.scorer import score_binding
 from src.validator import run_md_simulation, analyze_trajectory, OPENMM_AVAILABLE, OPENMM_ERROR
@@ -148,6 +149,10 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             urllib.request.urlretrieve(f"https://files.rcsb.org/download/{enzyme_data['pdb_id']}.pdb", pdb_file)
             logger.info(f"Downloaded {pdb_file}")
             
+        # Run PropKa protonation correction (Feature F1)
+        from src.propka_utils import correct_protonation_states
+        pdb_file = correct_protonation_states(pdb_file, ph=7.0, output_dir=task_dir)
+            
         center = get_active_site_center(pdb_file, enzyme_data['catalytic_residues'])
         logger.info(f"Active site center: [{center[0]:.2f}, {center[1]:.2f}, {center[2]:.2f}]")
         
@@ -166,37 +171,48 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
         
         num_modes = config['docking'].get('num_modes', 9)
         if has_docking_engine:
-            logger.info(f"Real docking engine detected. Running GNINA/Vina for {num_modes} poses...")
-            anchor_poses = dock_anchor(anchor_base, pdb_file, center, config)
+            logger.info("Real docking engine detected. Running interior anchor docking...")
+            from src.docking import dock_all_interior_positions
+            anchor_data = dock_all_interior_positions(polymer, pdb_file, center, config, chain_length=request.length)
         else:
             logger.info(f"No docking engine found on PATH. Generating {num_modes} mock anchor poses around active site center...")
             anchor_poses = generate_mock_anchor_poses(anchor_base, center, num_poses=num_modes)
+            anchor_data = [{'mol': p, 'chain_start': 0, 'is_interior': False} for p in anchor_poses]
             
-        if not anchor_poses:
+        if not anchor_data:
             raise RuntimeError("Docking returned 0 poses.")
             
-        logger.info(f"Docking returned {len(anchor_poses)} anchor poses.")
+        logger.info(f"Docking returned {len(anchor_data)} anchor poses.")
         
         remaining_growth = request.length - anchor_length
-        logger.info(f"Growing each of {len(anchor_poses)} anchor poses by {remaining_growth} monomers to {request.length}-mer...")
+        logger.info(f"Growing each of {len(anchor_data)} anchor poses by {remaining_growth} monomers to {request.length}-mer...")
         grown_poses = []
-        for i, anchor_pose in enumerate(anchor_poses):
-            logger.info(f"  Pose {i+1}/{len(anchor_poses)}: Growing...")
+        for i, pose_entry in enumerate(anchor_data):
+            anchor_pose = pose_entry['mol']
+            start_pos = pose_entry['chain_start']
+            logger.info(f"  Pose {i+1}/{len(anchor_data)} (Start monomer: {start_pos}): Growing...")
             if remaining_growth > 0:
                 grown = grow_polymer(anchor_pose, request.smiles, request.length, pdb_file, config, linkage_type=linkage_type)
             else:
                 grown = anchor_pose
                 
             if grown is not None:
-                logger.info(f"  Pose {i+1}/{len(anchor_poses)}: ✓ Growth succeeded ({grown.GetNumAtoms()} atoms)")
-                grown_poses.append((i+1, grown))
+                logger.info(f"  Pose {i+1}/{len(anchor_data)}: ✓ Growth succeeded ({grown.GetNumAtoms()} atoms)")
+                logger.info(f"    Optimizing pose geometry via local grid search...")
+                optimized_grown = local_grid_optimize(grown, pdb_file, enzyme_data, config)
+                grown_poses.append({
+                    'pose_num': i+1,
+                    'mol': optimized_grown,
+                    'chain_start': start_pos,
+                    'is_interior': start_pos > 0
+                })
             else:
-                logger.info(f"  Pose {i+1}/{len(anchor_poses)}: ✗ Growth FAILED (unresolvable clashes)")
+                logger.info(f"  Pose {i+1}/{len(anchor_data)}: ✗ Growth FAILED (unresolvable clashes)")
                 
         if not grown_poses:
             raise RuntimeError("All anchor poses failed to grow clash-free.")
             
-        logger.info(f"Growth complete: {len(grown_poses)}/{len(anchor_poses)} poses survived.")
+        logger.info(f"Growth complete: {len(grown_poses)}/{len(anchor_data)} poses survived.")
         
         with SIMULATION_TASKS_LOCK:
             SIMULATION_TASKS[task_id]['progress'] = 0.50
@@ -204,7 +220,12 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             
         logger.info(f"═══ Phase 3: Catalytic Geometry Filter & MM-GBSA Scoring ═══")
         passing_poses = []
-        for pose_num, grown_mol in grown_poses:
+        for p_entry in grown_poses:
+            pose_num = p_entry['pose_num']
+            grown_mol = p_entry['mol']
+            start_pos = p_entry['chain_start']
+            is_interior = p_entry['is_interior']
+            
             ligand_pdb = os.path.join(task_dir, f"grown_pose_{pose_num}.pdb")
             complex_pdb = os.path.join(task_dir, f"complex_pose_{pose_num}.pdb")
             from rdkit import Chem
@@ -217,7 +238,7 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
                 cutoff = enzyme_data['catalytic_cutoff_override']
                 
             if verdict == 'PASS':
-                logger.info(f"  Pose {pose_num}: ✓ PASS (distance {distance:.1f}Å < {cutoff:.1f}Å)")
+                logger.info(f"  Pose {pose_num} (Start: {start_pos}): ✓ PASS (distance {distance:.1f}Å < {cutoff:.1f}Å)")
                 score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
                 logger.info(f"  Pose {pose_num}: Score = {score_data['final_score']:.2f} kcal/mol (SASA: {score_data['buried_sasa']:.1f} Å²)")
                 passing_poses.append({
@@ -226,15 +247,47 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
                     'ligand_pdb': ligand_pdb,
                     'complex_pdb': complex_pdb,
                     'distance': distance,
-                    'score_data': score_data
+                    'score_data': score_data,
+                    'chain_start': start_pos,
+                    'is_interior': is_interior
                 })
             else:
-                logger.info(f"  Pose {pose_num}: ✗ REJECTED (distance {distance:.1f}Å > {cutoff:.1f}Å)")
+                logger.info(f"  Pose {pose_num} (Start: {start_pos}): ✗ REJECTED (distance {distance:.1f}Å > {cutoff:.1f}Å)")
                 
         n_passed = len(passing_poses)
         logger.info(f"Filter complete: {n_passed}/{len(grown_poses)} poses passed catalytic geometry check.")
         if n_passed == 0:
-            raise RuntimeError("No poses passed the catalytic geometry check.")
+            logger.info("🚨 No poses passed the strict geometry filter. Activating Dynamic Fallback (Induced-Fit MD Mode)...")
+            all_evaluated_poses = []
+            for p_entry in grown_poses:
+                pose_num = p_entry['pose_num']
+                grown_mol = p_entry['mol']
+                start_pos = p_entry['chain_start']
+                is_interior = p_entry['is_interior']
+                
+                ligand_pdb = os.path.join(task_dir, f"grown_pose_{pose_num}.pdb")
+                complex_pdb = os.path.join(task_dir, f"complex_pose_{pose_num}.pdb")
+                
+                _, dist = scan_catalytic_viability(complex_pdb, enzyme_data, config)
+                score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
+                
+                all_evaluated_poses.append({
+                    'pose_num': pose_num,
+                    'grown_mol': grown_mol,
+                    'ligand_pdb': ligand_pdb,
+                    'complex_pdb': complex_pdb,
+                    'distance': dist,
+                    'score_data': score_data,
+                    'chain_start': start_pos,
+                    'is_interior': is_interior
+                })
+            
+            # Sort by composite score: energy + 100 * distance
+            all_evaluated_poses.sort(key=lambda p: p['score_data']['final_score'] + 100.0 * p['distance'])
+            best_fallback = all_evaluated_poses[0]
+            logger.info(f"Selected Pose #{best_fallback['pose_num']} as fallback (distance: {best_fallback['distance']:.2f}Å, score: {best_fallback['score_data']['final_score']:.2f} kcal/mol)")
+            passing_poses.append(best_fallback)
+            n_passed = 1
             
         # Rank by score (lower score is better)
         passing_poses.sort(key=lambda p: p['score_data']['final_score'])
@@ -304,12 +357,26 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
                     f"Geometry: {'PASS' if best['distance'] < config['filters']['catalytic_cutoff'] else 'FAIL'} | "
                     f"MD: {best['md_analysis']['verdict']}")
         
+        # Calculate processivity score (Feature F3)
+        try:
+            from src.processivity import estimate_processivity
+            processity_results = estimate_processivity(
+                polymer, pdb_file, cleavage_position=best['chain_start'],
+                enzyme_data=enzyme_data, config=config, chain_length=request.length
+            )
+            processivity_score = processity_results['processivity_score']
+            logger.info(f"Processivity Score calculated: {processivity_score}")
+        except Exception as e:
+            logger.warning(f"Failed to calculate processivity score: {e}")
+            processivity_score = 0
+            processity_results = {"productive_sites": [], "positions_checked": 0}
+            
         # Prepare task result dictionary
         final_results = {
             "best_pose_num": best['pose_num'],
             "score": float(best['score_data']['final_score']),
             "interaction_energy": float(best['score_data']['interaction_energy']),
-            "solvation_energy": float(best['score_data']['solvation_energy']),
+            "solvation_energy": float(best['score_data']['nonpolar_solvation']),
             "sasa": float(best['score_data']['buried_sasa']),
             "attack_distance": float(best['distance']),
             "md_verdict": best['md_analysis']['verdict'],
@@ -320,6 +387,10 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             "openmm_error": OPENMM_ERROR,
             "all_poses_count": len(grown_poses),
             "passing_poses_count": n_passed,
+            "best_pose_chain_start": int(best['chain_start']),
+            "best_pose_is_interior": bool(best['is_interior']),
+            "processivity_score": int(processivity_score),
+            "processivity_checked_positions": int(processity_results['positions_checked']),
             "linkage_type": linkage_type
         }
         

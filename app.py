@@ -12,6 +12,7 @@ from rdkit.Chem import AllChem, Draw
 from src.builder import build_polymer, get_active_site_center, validate_input_structure
 from src.docking import dock_anchor
 from src.grower import grow_polymer
+from src.optimizer import local_grid_optimize
 from src.scanner import scan_catalytic_viability
 from src.scorer import score_binding
 from src.validator import run_md_simulation, analyze_trajectory, OPENMM_AVAILABLE, OPENMM_ERROR
@@ -411,6 +412,10 @@ if st.session_state.pipeline_running:
                 urllib.request.urlretrieve(f"https://files.rcsb.org/download/{enzyme_data['pdb_id']}.pdb", pdb_file)
                 add_log(f"Downloaded {pdb_file}")
                 
+            # Run PropKa protonation correction (Feature F1)
+            from src.propka_utils import correct_protonation_states
+            pdb_file = correct_protonation_states(pdb_file, ph=7.0, output_dir='./results')
+                
             center = get_active_site_center(pdb_file, enzyme_data['catalytic_residues'])
             add_log(f"Active site center: [{center[0]:.2f}, {center[1]:.2f}, {center[2]:.2f}]")
             
@@ -425,25 +430,25 @@ if st.session_state.pipeline_running:
             add_log(f"Building {anchor_length}-mer anchor fragment ({linkage_type} linkage)...")
             anchor_base = build_polymer(monomer_smiles, anchor_length, config, linkage_type=linkage_type)
             
-            # Check if real docking engines are available
+            # Detect whether a real docking engine (GNINA or Vina) is available on PATH
             engine_path = config['paths'].get('gnina_binary', 'gnina')
-            has_docking_engine = (shutil.which(engine_path) is not None or 
-                                  shutil.which(config['paths'].get('vina_binary', 'vina')) is not None)
-            
+            vina_path = config['paths'].get('vina_binary', 'vina')
+            has_docking_engine = (
+                shutil.which(engine_path) is not None
+                or shutil.which(vina_path) is not None
+            )
             num_modes = config['docking'].get('num_modes', 9)
-            
+
             if has_docking_engine:
-                add_log(f"Real docking engine detected. Running GNINA/Vina for {num_modes} poses...")
-                anchor_poses = dock_anchor(anchor_base, pdb_file, center, config)
-                if not anchor_poses:
-                    raise RuntimeError("Docking returned no poses.")
-                add_log(f"Docking returned {len(anchor_poses)} anchor poses.")
+                add_log("Real docking engine detected. Running interior anchor docking...")
+                from src.docking import dock_all_interior_positions
+                anchor_data = dock_all_interior_positions(polymer, pdb_file, center, config, chain_length=chain_length)
             else:
                 add_log(f"No docking engine on PATH. Generating {num_modes} mock anchor poses...")
                 anchor_poses = generate_mock_anchor_poses(anchor_base, center, num_poses=num_modes)
-                add_log(f"Generated {len(anchor_poses)} mock anchor poses around active site.")
-            
-            n_anchor_poses = len(anchor_poses)
+                anchor_data = [{'mol': p, 'chain_start': 0, 'is_interior': False} for p in anchor_poses]
+                
+            n_anchor_poses = len(anchor_data)
             
             # ── Growth Loop: Extend each anchor to full chain length ──
             progress_bar.progress(0.25)
@@ -453,8 +458,10 @@ if st.session_state.pipeline_running:
             grown_poses = []
             os.makedirs("results", exist_ok=True)
             
-            for i, anchor_pose in enumerate(anchor_poses):
-                add_log(f"  Pose {i+1}/{n_anchor_poses}: Growing...")
+            for i, pose_entry in enumerate(anchor_data):
+                anchor_pose = pose_entry['mol']
+                start_pos = pose_entry['chain_start']
+                add_log(f"  Pose {i+1}/{n_anchor_poses} (Start monomer: {start_pos}): Growing...")
                 if remaining_growth > 0:
                     grown = grow_polymer(anchor_pose, monomer_smiles, chain_length, pdb_file, config, linkage_type=linkage_type)
                 else:
@@ -464,7 +471,14 @@ if st.session_state.pipeline_running:
                     add_log(f"  Pose {i+1}/{n_anchor_poses}: ✗ Growth FAILED (unresolvable clashes)")
                 else:
                     add_log(f"  Pose {i+1}/{n_anchor_poses}: ✓ Growth succeeded ({grown.GetNumAtoms()} atoms)")
-                    grown_poses.append((i+1, grown))
+                    add_log(f"    Optimizing pose geometry via local grid search...")
+                    optimized_grown = local_grid_optimize(grown, pdb_file, enzyme_data, config)
+                    grown_poses.append({
+                        'pose_num': i+1,
+                        'mol': optimized_grown,
+                        'chain_start': start_pos,
+                        'is_interior': start_pos > 0
+                    })
                     
                 # Update progress within growth phase
                 frac = 0.25 + (0.20 * (i + 1) / n_anchor_poses)
@@ -484,7 +498,12 @@ if st.session_state.pipeline_running:
             
             passing_poses = []
             
-            for pose_num, grown_mol in grown_poses:
+            for p_entry in grown_poses:
+                pose_num = p_entry['pose_num']
+                grown_mol = p_entry['mol']
+                start_pos = p_entry['chain_start']
+                is_interior = p_entry['is_interior']
+                
                 # Save grown pose and create complex
                 ligand_pdb = f"results/grown_pose_{pose_num}.pdb"
                 complex_pdb = f"results/complex_pose_{pose_num}.pdb"
@@ -500,7 +519,7 @@ if st.session_state.pipeline_running:
                     cutoff = enzyme_data['catalytic_cutoff_override']
                 
                 if verdict == 'PASS':
-                    add_log(f"  Pose {pose_num}: ✓ PASS (distance {distance:.1f}Å < {cutoff:.1f}Å)")
+                    add_log(f"  Pose {pose_num} (Start: {start_pos}): ✓ PASS (distance {distance:.1f}Å < {cutoff:.1f}Å)")
                     
                     # Score passing poses with MM-GBSA
                     score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
@@ -513,17 +532,50 @@ if st.session_state.pipeline_running:
                         'complex_pdb': complex_pdb,
                         'distance': distance,
                         'score_data': score_data,
+                        'chain_start': start_pos,
+                        'is_interior': is_interior
                     })
                 else:
-                    add_log(f"  Pose {pose_num}: ✗ REJECTED (distance {distance:.1f}Å > {cutoff:.1f}Å)")
+                    add_log(f"  Pose {pose_num} (Start: {start_pos}): ✗ REJECTED (distance {distance:.1f}Å > {cutoff:.1f}Å)")
             
             n_passed_filter = len(passing_poses)
             add_log(f"Filter complete: {n_passed_filter}/{n_grown} poses passed catalytic geometry check.")
             
             if n_passed_filter == 0:
-                add_log("🚨 No poses passed the geometry filter.")
-                st.error("No poses passed the geometry filter.")
-                st.stop()
+                add_log("🚨 No poses passed the strict geometry filter. Activating Dynamic Fallback (Induced-Fit MD Mode)...")
+                st.warning("No poses passed the strict catalytic geometry filter.")
+                st.info("Activating Dynamic Fallback (Induced-Fit MD Mode): ranking poses based on composite distance-energy score and selecting the best candidate for MD simulation...")
+                
+                all_evaluated_poses = []
+                for p_entry in grown_poses:
+                    pose_num = p_entry['pose_num']
+                    grown_mol = p_entry['mol']
+                    start_pos = p_entry['chain_start']
+                    is_interior = p_entry['is_interior']
+                    
+                    ligand_pdb = f"results/grown_pose_{pose_num}.pdb"
+                    complex_pdb = f"results/complex_pose_{pose_num}.pdb"
+                    
+                    _, dist = scan_catalytic_viability(complex_pdb, enzyme_data, config)
+                    score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
+                    
+                    all_evaluated_poses.append({
+                        'pose_num': pose_num,
+                        'grown_mol': grown_mol,
+                        'ligand_pdb': ligand_pdb,
+                        'complex_pdb': complex_pdb,
+                        'distance': dist,
+                        'score_data': score_data,
+                        'chain_start': start_pos,
+                        'is_interior': is_interior
+                    })
+                
+                # Sort by composite score: energy + 100 * distance
+                all_evaluated_poses.sort(key=lambda p: p['score_data']['final_score'] + 100.0 * p['distance'])
+                best_fallback = all_evaluated_poses[0]
+                add_log(f"Selected Pose #{best_fallback['pose_num']} as fallback (distance: {best_fallback['distance']:.2f}Å, score: {best_fallback['score_data']['final_score']:.2f} kcal/mol)")
+                passing_poses.append(best_fallback)
+                n_passed_filter = 1
             
             # Rank passing poses by binding score (lower = better)
             passing_poses.sort(key=lambda p: p['score_data']['final_score'])
@@ -596,6 +648,20 @@ if st.session_state.pipeline_running:
                     f"Geometry: {'PASS' if best['distance'] < config['filters']['catalytic_cutoff'] else 'FAIL'} | "
                     f"MD: {best['md_analysis']['verdict']}")
             
+            # Calculate processivity score (Feature F3)
+            try:
+                from src.processivity import estimate_processivity
+                processity_results = estimate_processivity(
+                    polymer, pdb_file, cleavage_position=best['chain_start'],
+                    enzyme_data=enzyme_data, config=config, chain_length=chain_length
+                )
+                processivity_score = processity_results['processivity_score']
+                add_log(f"Processivity Score calculated: {processivity_score}")
+            except Exception as e:
+                add_log(f"Failed to calculate processivity score: {e}")
+                processivity_score = 0
+                processity_results = {"productive_sites": [], "positions_checked": 0}
+
             st.session_state.pipeline_running = False
             
             geom_verdict = 'PASS' if best['distance'] < config['filters']['catalytic_cutoff'] else 'FAIL'
@@ -614,6 +680,10 @@ if st.session_state.pipeline_running:
                 'complex_pdb_path': best_complex,
                 'ligand_pdb_path': best_ligand,
                 'best_pose_num': best['pose_num'],
+                'best_pose_chain_start': int(best['chain_start']),
+                'best_pose_is_interior': bool(best['is_interior']),
+                'processivity_score': int(processivity_score),
+                'processivity_checked_positions': int(processity_results['positions_checked']),
                 'is_mock': is_mock_run,
                 # Funnel statistics
                 'n_anchor_poses': n_anchor_poses,
@@ -711,21 +781,29 @@ if st.session_state.results is not None:
             """, unsafe_allow_html=True)
             
             # ── Metric cards ──
-            m1, m2 = st.columns(2)
+            m1, m2, m3 = st.columns(3)
             with m1:
                 st.markdown(f"""
                 <div class="report-card" style="text-align: center;">
                     <div class="metric-label">BURIED SASA</div>
-                    <div class="metric-value">{res['buried_sasa']:.1f} Å²</div>
+                    <div class="metric-value" style="font-size: 1.5rem;">{res['buried_sasa']:.1f} Å²</div>
                 </div>
                 """, unsafe_allow_html=True)
             with m2:
+                processivity_score = res.get('processivity_score', 0)
+                st.markdown(f"""
+                <div class="report-card" style="text-align: center;">
+                    <div class="metric-label">PROCESSIVITY SCORE</div>
+                    <div class="metric-value" style="font-size: 1.5rem; color: #8b5cf6;">{processivity_score}</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with m3:
                 final_outcome = 'REACTIVE' if (res['geometry_verdict'] == 'PASS' and res['md_verdict'] == 'STABLE') else 'INERT'
                 outcome_color = '#39ff14' if final_outcome == 'REACTIVE' else '#ff3333'
                 st.markdown(f"""
                 <div class="report-card" style="text-align: center;">
                     <div class="metric-label">FINAL OUTCOME</div>
-                    <div class="metric-value" style="color: {outcome_color};">
+                    <div class="metric-value" style="color: {outcome_color}; font-size: 1.5rem;">
                         {final_outcome}
                     </div>
                 </div>

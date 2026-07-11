@@ -159,7 +159,8 @@ def get_active_site_center(pdb_file, catalytic_residues):
     }
         
     for res_name, res_num in catalytic_residues.items():
-        target_atom = sidechain_atoms.get(res_name.upper(), 'CA')
+        res_name_clean = res_name.split('_')[0].upper()  # 'ASP_197' -> 'ASP'
+        target_atom = sidechain_atoms.get(res_name_clean, 'CA')
         if res_num in chain:
             residue = chain[res_num]
             if target_atom in residue:

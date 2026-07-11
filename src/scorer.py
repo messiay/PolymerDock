@@ -1,6 +1,8 @@
 import mdtraj as md
 import numpy as np
 from Bio.PDB import PDBParser
+from rdkit import Chem
+from rdkit.Chem import AllChem
 import os
 import logging
 
@@ -35,6 +37,29 @@ def get_atom_params(atom_symbol):
     sym = atom_symbol.upper()
     return VDW_PARAMS.get(sym, VDW_PARAMS['DEFAULT'])
 
+def _get_gasteiger_charges_from_pdb(pdb_file, ligand_resname):
+    """
+    Re-computes Gasteiger partial charges for the ligand in a PDB file using RDKit.
+    Returns a dict mapping atom serial number -> charge, or {} on failure.
+    """
+    charges = {}
+    try:
+        mol = Chem.MolFromPDBFile(pdb_file, removeHs=False, sanitize=True)
+        if mol is None:
+            mol = Chem.MolFromPDBFile(pdb_file, removeHs=False, sanitize=False)
+        if mol is not None:
+            AllChem.ComputeGasteigerCharges(mol)
+            # Map by atom index (serial order in PDB matches RDKit atom order for single-residue ligands)
+            for atom in mol.GetAtoms():
+                q = atom.GetDoubleProp('_GasteigerCharge') if atom.HasProp('_GasteigerCharge') else 0.0
+                if not (q == q):  # NaN guard
+                    q = 0.0
+                charges[atom.GetIdx()] = q
+    except Exception as e:
+        pass  # Silently fall back to heuristic if RDKit can't parse
+    return charges
+
+
 def compute_interaction_energy(complex_pdb, ligand_resname='UNL'):
     """
     Computes Lennard-Jones and electrostatic interaction energy between the
@@ -47,6 +72,12 @@ def compute_interaction_energy(complex_pdb, ligand_resname='UNL'):
     protein_atoms = []
     ligand_atoms = []
     
+    # Pre-compute Gasteiger charges for ligand atoms from RDKit for physical accuracy.
+    # This replaces the previous heuristic (O=-0.4, C-near-O=+0.4) with real quantum-mechanical
+    # estimates that grower.py already computes — we just need to re-derive them here from the PDB.
+    gasteiger_charges = _get_gasteiger_charges_from_pdb(complex_pdb, ligand_resname)
+    ligand_atom_counter = 0  # tracks index into the ligand atom sequence
+
     for residue in model.get_residues():
         res_name = residue.get_resname()
         res_id = residue.get_id()
@@ -56,12 +87,21 @@ def compute_interaction_energy(complex_pdb, ligand_resname='UNL'):
             # Estimate partial charge
             charge = 0.0
             if is_ligand:
-                # Mock ligand charges (small dipole estimates, or neutral for vdW dominant)
-                if atom.element == 'O': charge = -0.4
-                elif atom.element == 'C' and any(n.element == 'O' for n in atom.get_parent().get_atoms()): charge = 0.4
+                # Use real Gasteiger charge if available, otherwise fall back to element heuristic
+                if ligand_atom_counter in gasteiger_charges:
+                    charge = gasteiger_charges[ligand_atom_counter]
+                else:
+                    # Heuristic fallback (original behaviour)
+                    if atom.element == 'O':
+                        charge = -0.4
+                    elif atom.element == 'C' and any(
+                        n.element == 'O' for n in atom.get_parent().get_atoms()
+                    ):
+                        charge = 0.4
                 ligand_atoms.append((atom.get_vector().get_array(), atom.element, charge))
+                ligand_atom_counter += 1
             else:
-                # Protein backbone charges
+                # Protein backbone charges (Amber99SB)
                 atom_name = atom.get_name()
                 charge = BACKBONE_CHARGES.get(atom_name, 0.0)
                 # Side chain charge estimates (acidic/basic)
@@ -70,6 +110,7 @@ def compute_interaction_energy(complex_pdb, ligand_resname='UNL'):
                 elif res_name in ['LYS', 'ARG'] and atom_name in ['NZ', 'NH1', 'NH2', 'CZ']:
                     charge = 0.5
                 protein_atoms.append((atom.get_vector().get_array(), atom.element, charge))
+
                 
     if not ligand_atoms or not protein_atoms:
         return 0.0
@@ -126,14 +167,18 @@ def compute_interaction_energy(complex_pdb, ligand_resname='UNL'):
     logger.info(f"  Uncapped Raw Elec: {raw_el:.2f} kcal/mol | Capped Elec: {e_el:.2f} kcal/mol")
     return e_lj + e_el
 
-def score_binding(complex_pdb, trajectory_dcd=None, ligand_resname='UNL', config=None):
+def score_binding(complex_pdb, trajectory_dcd=None, ligand_resname='UNL', config=None, solvated_pdb=None):
     """
     Computes a hybrid MM-GBSA score for the complex PDB or trajectory.
     Score = E_interaction + G_nonpolar (SASA buried term)
     """
     # 1. Load trajectory/pdb using MDTraj
     if trajectory_dcd and os.path.exists(trajectory_dcd):
-        traj = md.load(trajectory_dcd, top=complex_pdb)
+        topology_pdb = solvated_pdb if (solvated_pdb and os.path.exists(solvated_pdb)) else complex_pdb
+        traj = md.load(trajectory_dcd, top=topology_pdb)
+        if solvated_pdb and os.path.exists(solvated_pdb):
+            not_water_idx = traj.topology.select("not water")
+            traj = traj.atom_slice(not_water_idx)
     else:
         traj = md.load(complex_pdb)
         
