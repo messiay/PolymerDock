@@ -199,11 +199,11 @@ def main():
         Chem.MolToPDBFile(grown_mol, ligand_pdb)
         save_complex(pdb_file, grown_mol, complex_pdb)
         
-        verdict, distance = scan_catalytic_viability(complex_pdb, enzyme_data, config)
-        
-        cutoff = config['filters'].get('catalytic_cutoff', 4.5)
-        if 'catalytic_cutoff_override' in enzyme_data:
-            cutoff = enzyme_data['catalytic_cutoff_override']
+        geom = scan_catalytic_viability(complex_pdb, enzyme_data, config, return_details=True)
+        verdict = geom['verdict']
+        distance = geom['distance']
+        cutoff = geom['cutoff']
+        attack_angle = geom['attack_angle']
             
         score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
         pose_entry = {
@@ -212,12 +212,14 @@ def main():
             'ligand_pdb': ligand_pdb,
             'complex_pdb': complex_pdb,
             'distance': distance,
+            'attack_angle': attack_angle,
             'score_data': score_data
         }
         all_evaluated_poses.append(pose_entry)
 
         if verdict == 'PASS':
-            print(f"  Pose {pose_num}: PASS (distance {distance:.2f}A < {cutoff:.2f}A)")
+            angle_str = f", angle {attack_angle:.1f}deg" if attack_angle is not None else ""
+            print(f"  Pose {pose_num}: PASS (distance {distance:.2f}A < {cutoff:.2f}A{angle_str})")
             print(f"            Score: {score_data['final_score']:.2f} kcal/mol (SASA: {score_data['buried_sasa']:.1f} A**2)")
             passing_poses.append(pose_entry)
         else:

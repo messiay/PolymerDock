@@ -232,13 +232,15 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             Chem.MolToPDBFile(grown_mol, ligand_pdb)
             save_complex(pdb_file, grown_mol, complex_pdb)
             
-            verdict, distance = scan_catalytic_viability(complex_pdb, enzyme_data, config)
-            cutoff = config['filters'].get('catalytic_cutoff', 4.5)
-            if 'catalytic_cutoff_override' in enzyme_data:
-                cutoff = enzyme_data['catalytic_cutoff_override']
+            geom = scan_catalytic_viability(complex_pdb, enzyme_data, config, return_details=True)
+            verdict = geom['verdict']
+            distance = geom['distance']
+            cutoff = geom['cutoff']
+            attack_angle = geom['attack_angle']
                 
             if verdict == 'PASS':
-                logger.info(f"  Pose {pose_num} (Start: {start_pos}): ✓ PASS (distance {distance:.1f}Å < {cutoff:.1f}Å)")
+                angle_str = f", angle {attack_angle:.1f}°" if attack_angle is not None else ""
+                logger.info(f"  Pose {pose_num} (Start: {start_pos}): ✓ PASS (distance {distance:.1f}Å < {cutoff:.1f}Å{angle_str})")
                 score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
                 logger.info(f"  Pose {pose_num}: Score = {score_data['final_score']:.2f} kcal/mol (SASA: {score_data['buried_sasa']:.1f} Å²)")
                 passing_poses.append({
@@ -247,6 +249,9 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
                     'ligand_pdb': ligand_pdb,
                     'complex_pdb': complex_pdb,
                     'distance': distance,
+                    'cutoff': cutoff,
+                    'attack_angle': attack_angle,
+                    'angle_pass': geom['angle_pass'],
                     'score_data': score_data,
                     'chain_start': start_pos,
                     'is_interior': is_interior
@@ -268,7 +273,8 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
                 ligand_pdb = os.path.join(task_dir, f"grown_pose_{pose_num}.pdb")
                 complex_pdb = os.path.join(task_dir, f"complex_pose_{pose_num}.pdb")
                 
-                _, dist = scan_catalytic_viability(complex_pdb, enzyme_data, config)
+                geom_fb = scan_catalytic_viability(complex_pdb, enzyme_data, config, return_details=True)
+                dist = geom_fb['distance']
                 score_data = score_binding(complex_pdb, ligand_resname='UNL', config=config)
                 
                 all_evaluated_poses.append({
@@ -277,6 +283,9 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
                     'ligand_pdb': ligand_pdb,
                     'complex_pdb': complex_pdb,
                     'distance': dist,
+                    'cutoff': geom_fb['cutoff'],
+                    'attack_angle': geom_fb['attack_angle'],
+                    'angle_pass': geom_fb['angle_pass'],
                     'score_data': score_data,
                     'chain_start': start_pos,
                     'is_interior': is_interior
@@ -300,7 +309,7 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             SIMULATION_TASKS[task_id]['phase'] = "Phase 4: Molecular Dynamics Validation (OpenMM)"
             
         logger.info(f"═══ Phase 4: Molecular Dynamics Validation (OpenMM) ═══")
-        n_to_validate = min(3, n_passed)
+        n_to_validate = min(config.get('md', {}).get('validate_top_n', 3), n_passed)
         md_results = []
         is_mock_run = False
         
@@ -308,17 +317,17 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             p = passing_poses[rank]
             logger.info(f"  Running MD on Rank {rank+1} (Pose {p['pose_num']})...")
             
-            traj_dcd, is_mock = run_md_simulation(p['complex_pdb'], p['ligand_pdb'], config, quick_test=request.quick_test)
+            traj_dcd, is_mock, solvated_pdb = run_md_simulation(p['complex_pdb'], p['ligand_pdb'], config, quick_test=request.quick_test)
             if is_mock:
                 is_mock_run = True
                 logger.warning("OpenMM unavailable. MD results are MOCK DATA.")
                 
-            md_analysis = analyze_trajectory(traj_dcd, p['complex_pdb'], config, ligand_resname='UNL', enzyme_data=enzyme_data)
+            md_analysis = analyze_trajectory(traj_dcd, p['complex_pdb'], config, ligand_resname='UNL', enzyme_data=enzyme_data, solvated_pdb=solvated_pdb)
             logger.info(f"  Rank {rank+1}: {md_analysis['verdict']} (RMSD: {md_analysis['avg_rmsd']:.2f}Å, Cat.Dist: {md_analysis['avg_distance']:.2f}Å)")
             
             if os.path.exists(traj_dcd):
                 try:
-                    traj_score = score_binding(p['complex_pdb'], trajectory_dcd=traj_dcd, ligand_resname='UNL', config=config)
+                    traj_score = score_binding(p['complex_pdb'], trajectory_dcd=traj_dcd, ligand_resname='UNL', config=config, solvated_pdb=solvated_pdb)
                     logger.info(f"  Rank {rank+1}: Trajectory-averaged score = {traj_score['final_score']:.2f} kcal/mol")
                     p['score_data'] = traj_score
                 except Exception as e:
@@ -352,9 +361,10 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             if os.path.abspath(best['traj_dcd']) != os.path.abspath(dest_traj):
                 shutil.copy(best['traj_dcd'], dest_traj)
             
+        effective_cutoff = float(best.get('cutoff', config['filters']['catalytic_cutoff']))
         logger.info("═══ Pipeline Complete ═══")
         logger.info(f"Best pose: #{best['pose_num']} | Score: {best['score_data']['final_score']:.2f} | "
-                    f"Geometry: {'PASS' if best['distance'] < config['filters']['catalytic_cutoff'] else 'FAIL'} | "
+                    f"Geometry: {'PASS' if best['distance'] < effective_cutoff else 'FAIL'} | "
                     f"MD: {best['md_analysis']['verdict']}")
         
         # Calculate processivity score (Feature F3)
@@ -379,6 +389,9 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             "solvation_energy": float(best['score_data']['nonpolar_solvation']),
             "sasa": float(best['score_data']['buried_sasa']),
             "attack_distance": float(best['distance']),
+            "catalytic_cutoff": effective_cutoff,
+            "attack_angle": best.get('attack_angle'),
+            "angle_pass": bool(best.get('angle_pass', False)),
             "md_verdict": best['md_analysis']['verdict'],
             "avg_rmsd": float(best['md_analysis']['avg_rmsd']),
             "avg_distance": float(best['md_analysis']['avg_distance']),
@@ -387,6 +400,7 @@ def run_pipeline_thread(task_id, request: SimulationRequest):
             "openmm_error": OPENMM_ERROR,
             "all_poses_count": len(grown_poses),
             "passing_poses_count": n_passed,
+            "validated_poses_count": len(md_results),
             "best_pose_chain_start": int(best['chain_start']),
             "best_pose_is_interior": bool(best['is_interior']),
             "processivity_score": int(processivity_score),

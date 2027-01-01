@@ -4,70 +4,143 @@ from rdkit.Chem import AllChem
 from Bio.PDB import PDBParser
 import os
 
+def _find_condensation_sites(monomer, linkage_type='ester'):
+    """
+    Identifies (head_nuc_idx, acyl_c_idx, leaving_oh_idx) for a closed-shell
+    monomer undergoing condensation polymerization (ester or amide).
+    Returns None if the monomer lacks the required bifunctional groups.
+    """
+    acid_pat = Chem.MolFromSmarts('[CX3](=O)[OX2H1]')
+    acid_matches = monomer.GetSubstructMatches(acid_pat)
+    if not acid_matches:
+        return None
+    acyl_c_idx = acid_matches[0][0]
+    leaving_oh_idx = acid_matches[0][2]
+    acid_o_indices = {m[2] for m in acid_matches}
+
+    head_idx = None
+    if linkage_type == 'ester':
+        oh_pat = Chem.MolFromSmarts('[OX2H1]')
+        for m in monomer.GetSubstructMatches(oh_pat):
+            o_idx = m[0]
+            if o_idx in acid_o_indices:
+                continue
+            atom = monomer.GetAtomWithIdx(o_idx)
+            # Ensure neighbor is not a carbonyl carbon
+            if not any(
+                nbr.GetSymbol() == 'C' and any(
+                    b.GetBondType() == Chem.BondType.DOUBLE and b.GetOtherAtom(nbr).GetSymbol() == 'O'
+                    for b in nbr.GetBonds()
+                )
+                for nbr in atom.GetNeighbors()
+            ):
+                head_idx = o_idx
+                break
+    elif linkage_type == 'amide':
+        amine_pat = Chem.MolFromSmarts('[NX3;H2,H1;!$(NC=O)]')
+        matches = monomer.GetSubstructMatches(amine_pat)
+        if matches:
+            head_idx = matches[0][0]
+
+    if head_idx is None:
+        return None
+    return head_idx, acyl_c_idx, leaving_oh_idx
+
+
 def build_polymer(smiles_string, chain_length, config=None, linkage_type='ester'):
     """
-    Generates a chemically valid 3D polymer molecule from a monomer SMILES string
-    by chaining them together through the specified linkage type.
+    Generates a chemically valid 3D polymer molecule from a monomer SMILES string.
+    Supports both:
+      1. Closed-shell condensation monomers (ester: PET/PLA, amide: Nylon-6)
+         with exact H2O leaving-group removal (-OH from -COOH, H from -OH/-NH2).
+      2. Legacy radical-terminated monomer SMILES (backward compatibility).
     """
     monomer = Chem.MolFromSmiles(smiles_string)
     if monomer is None:
         raise ValueError(f"Invalid monomer SMILES string: {smiles_string}")
-        
-    # Find tail index based on linkage type
-    LINKAGE_PATTERNS = {
-        'ester': ('[CX3](=O)[OX2H1]', 2),
-        'amide': ('[CX3](=O)[NX3H1]', 2),
-        'glycosidic': ('[OX2H1]', 0),
-    }
-    
-    tail_idx = None
-    if linkage_type in LINKAGE_PATTERNS:
-        pattern, match_idx = LINKAGE_PATTERNS[linkage_type]
-        pat = Chem.MolFromSmarts(pattern)
-        matches = monomer.GetSubstructMatches(pat)
-        if matches:
-            tail_idx = matches[0][match_idx]
-            
-    if tail_idx is None:
-        # Generic fallback: last atom
-        tail_idx = monomer.GetNumAtoms() - 1
-        
-    # Head index: carbon with radical electrons
-    head_idx = None
-    for atom in monomer.GetAtoms():
-        if atom.GetSymbol() == 'C' and atom.GetNumRadicalElectrons() > 0:
-            head_idx = atom.GetIdx()
-            break
-    if head_idx is None:
-        # Try to find a carbon that is not the carbonyl carbon or tail atom
+
+    has_radical = any(a.GetNumRadicalElectrons() > 0 for a in monomer.GetAtoms())
+
+    cond_sites = None
+    if not has_radical and linkage_type in ('ester', 'amide'):
+        cond_sites = _find_condensation_sites(monomer, linkage_type=linkage_type)
+
+    if cond_sites is not None:
+        # Exact condensation polymerization: remove leaving -OH of terminal -COOH
+        # and bond acyl C(=O) to incoming nucleophilic -OH or -NH2.
+        head_idx, acyl_c_idx, leaving_oh_idx = cond_sites
+        rw_mol = Chem.RWMol(monomer)
+        active_acyl_c = acyl_c_idx
+        active_leaving_oh = leaving_oh_idx
+
+        for i in range(1, chain_length):
+            offset = rw_mol.GetNumAtoms()
+            rw_mol.InsertMol(monomer)
+            new_head = head_idx + offset
+            next_acyl_c = acyl_c_idx + offset
+            next_leaving_oh = leaving_oh_idx + offset
+
+            rw_mol.AddBond(active_acyl_c, new_head, Chem.BondType.SINGLE)
+            rw_mol.RemoveAtom(active_leaving_oh)
+
+            # Removing an atom strictly before `offset` shifts higher indices down by 1
+            if active_leaving_oh < next_acyl_c:
+                next_acyl_c -= 1
+            if active_leaving_oh < next_leaving_oh:
+                next_leaving_oh -= 1
+            active_acyl_c = next_acyl_c
+            active_leaving_oh = next_leaving_oh
+    else:
+        # Legacy radical / generic linking path (preserves test_phase1.py compatibility)
+        LINKAGE_PATTERNS = {
+            'ester': ('[CX3](=O)[OX2H1]', 2),
+            'amide': ('[CX3](=O)[NX3H1]', 2),
+            'glycosidic': ('[OX2H1]', 0),
+        }
+
+        tail_idx = None
+        if linkage_type in LINKAGE_PATTERNS:
+            pattern, match_idx = LINKAGE_PATTERNS[linkage_type]
+            pat = Chem.MolFromSmarts(pattern)
+            matches = monomer.GetSubstructMatches(pat)
+            if matches:
+                tail_idx = matches[0][match_idx]
+
+        if tail_idx is None:
+            tail_idx = monomer.GetNumAtoms() - 1
+
+        head_idx = None
         for atom in monomer.GetAtoms():
-            if atom.GetSymbol() == 'C' and atom.GetIdx() != tail_idx:
+            if atom.GetSymbol() == 'C' and atom.GetNumRadicalElectrons() > 0:
                 head_idx = atom.GetIdx()
                 break
         if head_idx is None:
-            head_idx = 0
-            
-    # Build polymer using RWMol
-    rw_mol = Chem.RWMol(monomer)
-    num_atoms = monomer.GetNumAtoms()
-    active_tail = tail_idx
-    
-    for i in range(1, chain_length):
-        offset = rw_mol.GetNumAtoms()
-        rw_mol.InsertMol(monomer)
-        new_head = head_idx + offset
-        rw_mol.AddBond(active_tail, new_head, Chem.BondType.SINGLE)
-        active_tail = tail_idx + offset
-        
-    # Adjust radical electrons for linked units
-    for i in range(1, chain_length):
-        h_idx = head_idx + i * num_atoms
-        rw_mol.GetAtomWithIdx(h_idx).SetNumRadicalElectrons(0)
-        
-    for i in range(chain_length - 1):
-        t_idx = tail_idx + i * num_atoms
-        rw_mol.GetAtomWithIdx(t_idx).SetNumRadicalElectrons(0)
-        
+            for atom in monomer.GetAtoms():
+                if atom.GetSymbol() == 'C' and atom.GetIdx() != tail_idx:
+                    head_idx = atom.GetIdx()
+                    break
+            if head_idx is None:
+                head_idx = 0
+
+        rw_mol = Chem.RWMol(monomer)
+        num_atoms = monomer.GetNumAtoms()
+        active_tail = tail_idx
+
+        for i in range(1, chain_length):
+            offset = rw_mol.GetNumAtoms()
+            rw_mol.InsertMol(monomer)
+            new_head = head_idx + offset
+            rw_mol.AddBond(active_tail, new_head, Chem.BondType.SINGLE)
+            active_tail = tail_idx + offset
+
+        for i in range(1, chain_length):
+            h_idx = head_idx + i * num_atoms
+            rw_mol.GetAtomWithIdx(h_idx).SetNumRadicalElectrons(0)
+
+        for i in range(chain_length - 1):
+            t_idx = tail_idx + i * num_atoms
+            rw_mol.GetAtomWithIdx(t_idx).SetNumRadicalElectrons(0)
+
     polymer = rw_mol.GetMol()
     Chem.SanitizeMol(polymer)
     polymer = Chem.AddHs(polymer)

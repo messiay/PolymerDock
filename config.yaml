@@ -19,6 +19,11 @@ filters:
   catalytic_time_fraction: 0.5  # must hold <4.5A for 50% of MD
 md:
   minimization_steps: 500
+  temperature_K: 300.0
+  salt_molar: 0.15
+  restraint_k_kj_mol_nm2: 1000.0
+  charge_method: nagl_am1bcc
+  report_interval_ps: 10.0
   equilibration_nvt_ps: 100    # NVT equilibration duration in picoseconds
   equilibration_npt_ps: 100    # NPT equilibration duration in picoseconds
   production_ns: 0.1            # 0.1 nanosecond production run (quick test)
@@ -27,7 +32,7 @@ md:
   validate_top_n: 1            # number of top-ranked poses to run MD on (increase for broader validation)
 paths:
   gnina_binary: /usr/bin/gnina
-  vina_binary: C:/Users/arjun/Downloads/vina.exe
+  vina_binary: vina
   output_dir: ./results
 
 mechanism_params:

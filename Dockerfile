@@ -42,6 +42,7 @@ RUN micromamba install -y -n base -c conda-forge \
     biopython \
     openmm \
     mdtraj \
+    openbabel \
     && micromamba clean -afy
 
 RUN micromamba install -y -n base -c conda-forge \
@@ -57,6 +58,7 @@ RUN micromamba run -n base pip install --no-cache-dir \
     meeko \
     gemmi \
     pdbfixer \
+    propka \
     fastapi \
     uvicorn \
     pydantic \

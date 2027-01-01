@@ -598,18 +598,18 @@ if st.session_state.pipeline_running:
                 p = passing_poses[rank]
                 add_log(f"  Running MD on Rank {rank+1} (Pose {p['pose_num']})...")
                 
-                traj_dcd, is_mock = run_md_simulation(p['complex_pdb'], p['ligand_pdb'], config, quick_test=True)
+                traj_dcd, is_mock, solvated_pdb = run_md_simulation(p['complex_pdb'], p['ligand_pdb'], config, quick_test=True)
                 if is_mock:
                     is_mock_run = True
                     st.error("⚠️ OpenMM unavailable. MD results are MOCK DATA.")
-                md_analysis = analyze_trajectory(traj_dcd, p['complex_pdb'], config, ligand_resname='UNL', enzyme_data=enzyme_data)
+                md_analysis = analyze_trajectory(traj_dcd, p['complex_pdb'], config, ligand_resname='UNL', enzyme_data=enzyme_data, solvated_pdb=solvated_pdb)
                 
                 add_log(f"  Rank {rank+1}: {md_analysis['verdict']} (RMSD: {md_analysis['avg_rmsd']:.2f}Å, Cat.Dist: {md_analysis['avg_distance']:.2f}Å)")
                 
-                # Gap #11: Re-score with trajectory for MM-GBSA averaging
+                # Re-score with trajectory for MM/SASA averaging
                 if os.path.exists(traj_dcd):
                     try:
-                        traj_score = score_binding(p['complex_pdb'], trajectory_dcd=traj_dcd, ligand_resname='UNL', config=config)
+                        traj_score = score_binding(p['complex_pdb'], trajectory_dcd=traj_dcd, ligand_resname='UNL', config=config, solvated_pdb=solvated_pdb)
                         add_log(f"  Rank {rank+1}: Trajectory-averaged score = {traj_score['final_score']:.2f} kcal/mol")
                         p['score_data'] = traj_score  # Update with trajectory-averaged score
                     except Exception:

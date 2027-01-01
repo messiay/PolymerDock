@@ -78,6 +78,9 @@ def save_complex(enzyme_pdb, ligand_mol, output_pdb):
     # Write merged files
     with open(output_pdb, 'w') as f:
         f.writelines(clean_enzyme_lines)
+        last_non_empty = next((ln for ln in reversed(clean_enzyme_lines) if ln.strip()), "")
+        if not last_non_empty.startswith("TER"):
+            f.write("TER\n")
         f.write(shifted_pdb_block)
         f.write("END\n")
         

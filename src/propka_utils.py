@@ -56,6 +56,7 @@ def correct_protonation_states(pdb_file, ph=7.0, output_dir='./results'):
         fixer.missingResidues = {}
         fixer.findNonstandardResidues()
         fixer.replaceNonstandardResidues()
+        fixer.removeHeterogens(keepWater=False)
         fixer.findMissingAtoms()
         fixer.addMissingAtoms()
         fixer.addMissingHydrogens(ph)

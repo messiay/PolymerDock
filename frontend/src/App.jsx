@@ -44,7 +44,7 @@ export default function App() {
         setLoadingEnzymes(true);
         const response = await fetch('/api/enzymes');
         if (!response.ok) throw new Error("Failed to load enzyme database.");
-        const data = await response.ok ? await response.json() : {};
+        const data = await response.json();
         setEnzymes(data);
         setLoadingEnzymes(false);
       } catch (err) {
@@ -609,18 +609,27 @@ export default function App() {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     
                     {/* Catalytic Attack Viability */}
-                    <div className="glass-card" style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(255,255,255,0.02)' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <div className={`traffic-indicator ${results.attack_distance < 4.5 ? 'indicator-green' : 'indicator-red'}`} />
-                        <div>
-                          <span style={{ fontSize: '0.82rem', fontWeight: '600', display: 'block' }}>Catalytic Proximity Filter</span>
-                          <span style={{ fontSize: '0.7rem', color: '#8b949e' }}>Nucleophile distance to carbonyl &lt; 4.5 Å</span>
+                    {(() => {
+                      const cutoff = results.catalytic_cutoff ?? 4.5;
+                      const geomPass = results.attack_distance < cutoff;
+                      return (
+                        <div className="glass-card" style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(255,255,255,0.02)' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                            <div className={`traffic-indicator ${geomPass ? 'indicator-green' : 'indicator-red'}`} />
+                            <div>
+                              <span style={{ fontSize: '0.82rem', fontWeight: '600', display: 'block' }}>Catalytic Proximity Filter</span>
+                              <span style={{ fontSize: '0.7rem', color: '#8b949e' }}>
+                                Nucleophile distance &lt; {cutoff.toFixed(1)} Å
+                                {results.attack_angle != null ? ` • Attack angle: ${results.attack_angle.toFixed(1)}°` : ''}
+                              </span>
+                            </div>
+                          </div>
+                          <span className="font-outfit" style={{ fontSize: '0.9rem', fontWeight: 'bold', color: geomPass ? '#10b981' : '#ef4444' }}>
+                            {geomPass ? 'PASS' : 'FAIL'}
+                          </span>
                         </div>
-                      </div>
-                      <span className="font-outfit" style={{ fontSize: '0.9rem', fontWeight: 'bold', color: results.attack_distance < 4.5 ? '#10b981' : '#ef4444' }}>
-                        {results.attack_distance < 4.5 ? 'PASS' : 'FAIL'}
-                      </span>
-                    </div>
+                      );
+                    })()}
 
                     {/* MD Stability */}
                     <div className="glass-card" style={{ padding: '12px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(255,255,255,0.02)' }}>
@@ -664,7 +673,7 @@ export default function App() {
                   {/* Quantitative metrics grid */}
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
                     <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>MM-GBSA Energy</span>
+                      <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>MM/SASA Score</span>
                       <span className="font-outfit" style={{ fontSize: '1.2rem', fontWeight: '800', color: '#a78bfa' }}>
                         {results.score.toFixed(1)} <span style={{ fontSize: '0.75rem', fontWeight: 'normal' }}>kcal/mol</span>
                       </span>
@@ -698,24 +707,30 @@ export default function App() {
                       </span>
                     </div>
 
-                    <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>Final Outcome</span>
-                      <span className="font-outfit" style={{
-                        fontSize: '1.15rem',
-                        fontWeight: '800',
-                        color: (results.attack_distance < 4.5 && results.md_verdict === 'STABLE') ? '#10b981' : '#ef4444',
-                        textShadow: (results.attack_distance < 4.5 && results.md_verdict === 'STABLE') ? '0 0 8px rgba(16, 185, 129, 0.4)' : '0 0 8px rgba(239, 68, 68, 0.4)'
-                      }}>
-                        {(results.attack_distance < 4.5 && results.md_verdict === 'STABLE') ? 'REACTIVE' : 'INERT'}
-                      </span>
-                    </div>
+                    {(() => {
+                      const cutoff = results.catalytic_cutoff ?? 4.5;
+                      const isReactive = results.attack_distance < cutoff && results.md_verdict === 'STABLE';
+                      return (
+                        <div className="glass-card" style={{ padding: '12px', textAlign: 'center', background: 'rgba(255,255,255,0.01)' }}>
+                          <span style={{ fontSize: '0.72rem', color: '#8b949e', display: 'block', marginBottom: '2px' }}>Final Outcome</span>
+                          <span className="font-outfit" style={{
+                            fontSize: '1.15rem',
+                            fontWeight: '800',
+                            color: isReactive ? '#10b981' : '#ef4444',
+                            textShadow: isReactive ? '0 0 8px rgba(16, 185, 129, 0.4)' : '0 0 8px rgba(239, 68, 68, 0.4)'
+                          }}>
+                            {isReactive ? 'REACTIVE' : 'INERT'}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Funnel yield metrics */}
                   <div style={{ fontSize: '0.75rem', color: '#8b949e', display: 'flex', justifyContent: 'space-between', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '12px' }}>
                     <span>Docked: {results.all_poses_count} poses</span>
                     <span>Passed Geometry: {results.passing_poses_count} poses</span>
-                    <span>Validated: {n_to_validate} pose{n_to_validate > 1 ? 's' : ''}</span>
+                    <span>Validated: {results.validated_poses_count ?? 1} pose{(results.validated_poses_count ?? 1) !== 1 ? 's' : ''}</span>
                   </div>
                 </div>
               </div>

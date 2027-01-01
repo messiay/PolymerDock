@@ -4,6 +4,10 @@ import shutil
 import yaml
 from rdkit import Chem
 from meeko import MoleculePreparation
+try:
+    from meeko import PDBQTWriterLegacy
+except ImportError:
+    PDBQTWriterLegacy = None
 import logging
 
 logger = logging.getLogger('simdock')
@@ -15,8 +19,13 @@ def prepare_ligand_pdbqt(rdkit_mol, output_path):
     """
     mol_with_hs = Chem.AddHs(rdkit_mol, addCoords=True)
     preparator = MoleculePreparation()
-    preparator.prepare(mol_with_hs)
-    pdbqt_str = preparator.write_pdbqt_string()
+    mol_setups = preparator.prepare(mol_with_hs)
+    if PDBQTWriterLegacy is not None and mol_setups:
+        pdbqt_str, is_ok, err_msg = PDBQTWriterLegacy.write_string(mol_setups[0])
+        if not is_ok:
+            raise RuntimeError(f"Meeko PDBQT writing failed: {err_msg}")
+    else:
+        pdbqt_str = preparator.write_pdbqt_string()
     
     with open(output_path, 'w') as f:
         f.write(pdbqt_str)
@@ -47,11 +56,19 @@ def prepare_receptor_pdbqt(pdb_file, out_dir):
     if shutil.which('obabel') is not None:
         try:
             result = subprocess.run(
-                ['obabel', pdb_file, '-O', receptor_pdbqt,
+                ['obabel', '-ipdb', pdb_file, '-opdbqt', '-O', receptor_pdbqt,
                  '--partialcharge', 'gasteiger', '-xr'],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
             )
             if result.returncode == 0 and os.path.exists(receptor_pdbqt):
+                # Strip non-coordinate header/title tags that can cause Vina PDBQT parse errors on raw PDBs
+                with open(receptor_pdbqt, 'r', encoding='utf-8') as rf:
+                    pdbqt_lines = [
+                        ln for ln in rf
+                        if ln.startswith(('ATOM', 'HETATM', 'TER', 'END', 'REMARK', 'ROOT', 'ENDROOT', 'BRANCH', 'ENDBRANCH', 'TORSDOF'))
+                    ]
+                with open(receptor_pdbqt, 'w', encoding='utf-8') as wf:
+                    wf.writelines(pdbqt_lines)
                 logger.info(f"Receptor PDBQT prepared via obabel: {receptor_pdbqt}")
                 return receptor_pdbqt
             else:
@@ -250,7 +267,6 @@ def dock_anchor(anchor_mol, enzyme_pdb, center, config):
     # Assign bond orders from the template (anchor_mol) and sanitize
     from rdkit.Chem import AllChem
     template_mol = Chem.MolFromPDBFile(anchor_pdb, removeHs=False)
-    print(f"DEBUG: anchor_pdb = {anchor_pdb}, exists = {os.path.exists(anchor_pdb)}, template_mol is None? {template_mol is None}", flush=True)
     if template_mol is not None:
         template_heavy = Chem.RemoveHs(template_mol)
     else:

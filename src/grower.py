@@ -89,10 +89,137 @@ def find_active_tail(mol, linkage_type='ester'):
 
 # Standard equilibrium bond lengths for each linkage type (Angstroms)
 LINKAGE_BOND_LENGTHS = {
-    'ester':      1.43,  # O-C(=O) single bond
+    'ester':      1.43,  # O-C(=O) single bond (legacy path)
     'amide':      1.34,  # N-C(=O) single bond (partial double-bond character)
     'glycosidic': 1.43,  # O-C glycosidic single bond
 }
+
+CONDENSATION_BOND_LENGTHS = {
+    'ester': 1.34,  # acyl C(=O)-O ester single bond
+    'amide': 1.33,  # acyl C(=O)-N amide bond
+}
+
+
+def find_condensation_atoms(mol, linkage_type='ester'):
+    """
+    Identifies (head_nuc_idx, acyl_c_idx, leaving_oh_idx) in a heavy-atom-only
+    monomer or growing polymer chain for condensation polymerization.
+    Returns None if not applicable.
+    """
+    acid_pat = Chem.MolFromSmarts('[CX3](=O)[OX2D1]')
+    acid_matches = mol.GetSubstructMatches(acid_pat)
+    if not acid_matches:
+        return None
+
+    # Use the last terminal -COOH match so growth always extends from the active tail
+    acyl_c_idx, _, leaving_oh_idx = acid_matches[-1]
+    acid_o_indices = {m[2] for m in acid_matches}
+
+    head_idx = None
+    if linkage_type == 'ester':
+        oh_pat = Chem.MolFromSmarts('[OX2D1]')
+        for m in mol.GetSubstructMatches(oh_pat):
+            o_idx = m[0]
+            if o_idx in acid_o_indices:
+                continue
+            atom = mol.GetAtomWithIdx(o_idx)
+            # Exclude carbonyl oxygens and acid oxygens
+            if any(
+                b.GetBondType() == Chem.BondType.DOUBLE
+                for b in atom.GetBonds()
+            ):
+                continue
+            if not any(
+                nbr.GetSymbol() == 'C' and any(
+                    b.GetBondType() == Chem.BondType.DOUBLE and b.GetOtherAtom(nbr).GetSymbol() == 'O'
+                    for b in nbr.GetBonds()
+                )
+                for nbr in atom.GetNeighbors()
+            ):
+                head_idx = o_idx
+                break
+    elif linkage_type == 'amide':
+        amine_pat = Chem.MolFromSmarts('[NX3D1;!$(NC=O)]')
+        matches = mol.GetSubstructMatches(amine_pat)
+        if matches:
+            head_idx = matches[0][0]
+
+    if head_idx is None:
+        return None
+    return head_idx, acyl_c_idx, leaving_oh_idx
+
+
+def attach_condensation_at_angle(current_mol, monomer_mol, angle, acyl_c_idx, leaving_oh_idx, head_idx, linkage_type='ester'):
+    """
+    Condensation-attaches monomer_mol to current_mol: removes leaving -OH on
+    acyl_c_idx, aligns incoming nucleophilic head_idx along the C(=O)->OH vector
+    at equilibrium bond length, rotates by torsion `angle`, and locally UFF-minimizes
+    only the newly attached monomer while freezing parent heavy atoms.
+    """
+    current = Chem.RWMol(current_mol)
+    monomer = Chem.Mol(monomer_mol)
+
+    n1 = current.GetNumAtoms()
+    n2 = monomer.GetNumAtoms()
+
+    conf1 = current.GetConformer()
+    conf2 = monomer.GetConformer()
+
+    P_acyl = np.array(conf1.GetAtomPosition(acyl_c_idx))
+    P_oh = np.array(conf1.GetAtomPosition(leaving_oh_idx))
+    P_head = np.array(conf2.GetAtomPosition(head_idx))
+
+    v = P_oh - P_acyl
+    norm_v = np.linalg.norm(v)
+    u = np.array([1.0, 0.0, 0.0]) if norm_v < 1e-5 else (v / norm_v)
+
+    d = CONDENSATION_BOND_LENGTHS.get(linkage_type, 1.34)
+    P_head_new = P_acyl + d * u
+
+    translation = P_head_new - P_head
+    for i in range(n2):
+        conf2.SetAtomPosition(i, np.array(conf2.GetAtomPosition(i)) + translation)
+
+    theta = np.radians(angle)
+    cos_t, sin_t = np.cos(theta), np.sin(theta)
+    ux, uy, uz = u
+    cross_matrix = np.array([
+        [0.0, -uz, uy],
+        [uz, 0.0, -ux],
+        [-uy, ux, 0.0]
+    ])
+    R = cos_t * np.eye(3) + sin_t * cross_matrix + (1 - cos_t) * np.outer(u, u)
+
+    for i in range(n2):
+        pos = np.array(conf2.GetAtomPosition(i))
+        conf2.SetAtomPosition(i, R.dot(pos - P_acyl) + P_acyl)
+
+    current.InsertMol(monomer)
+    new_head_idx = head_idx + n1
+    current.AddBond(acyl_c_idx, new_head_idx, Chem.BondType.SINGLE)
+    current.RemoveAtom(leaving_oh_idx)
+
+    # Clear implicit-H freeze flags if any & ensure clean valence
+    candidate = current.GetMol()
+    try:
+        mol_opt = Chem.Mol(candidate)
+        mol_opt.UpdatePropertyCache(strict=False)
+        Chem.FastFindRings(mol_opt)
+        ff = AllChem.UFFGetMoleculeForceField(mol_opt)
+        if ff:
+            # Parent atoms after removing leaving_oh_idx occupy indices 0..(n1 - 2)
+            for i in range(n1 - 1):
+                ff.AddFixedPoint(i)
+            ff.Minimize(maxIts=300)
+        candidate = mol_opt
+    except Exception:
+        return None
+
+    try:
+        Chem.SanitizeMol(candidate)
+    except Exception:
+        return None
+    return candidate
 
 def attach_at_angle(current_mol, monomer_mol, angle, tail_idx, head_idx, linkage_type='ester'):
     """
@@ -264,52 +391,100 @@ def optimize_hydrogens(mol):
 
 def grow_polymer(anchor_pose, monomer_smiles, chain_length, enzyme_pdb, config, linkage_type='ester'):
     """
-    Sequentially grows the anchor pose to the target chain length using 
+    Sequentially grows the anchor pose to the target chain length using
     torsion-sampling and energy scoring.
+    Automatically uses exact condensation chemistry for closed-shell ester/amide
+    monomers, and retains the legacy radical path for backward compatibility.
     """
     # 1. Strip hydrogens from the anchor pose to work with heavy atoms
     current = Chem.RemoveHs(anchor_pose)
     num_anchor_heavy = current.GetNumAtoms()
-    
+
     # 2. Prepare 3D monomer template (heavy atoms only)
     monomer_unit = Chem.MolFromSmiles(monomer_smiles)
+    if monomer_unit is None:
+        raise ValueError(f"Invalid monomer SMILES: {monomer_smiles}")
+    has_radical = any(a.GetNumRadicalElectrons() > 0 for a in monomer_unit.GetAtoms())
+
     monomer_3d = Chem.Mol(monomer_unit)
     AllChem.EmbedMolecule(monomer_3d, randomSeed=42)
     AllChem.UFFOptimizeMolecule(monomer_3d)
     monomer_3d = Chem.RemoveHs(monomer_3d)
-    
-    # Find linking indices in the heavy monomer template
-    monomer_head_idx, monomer_tail_idx = find_heavy_linking_atoms(monomer_3d, linkage_type=linkage_type)
     num_monomer_atoms = monomer_3d.GetNumAtoms()
-    
+
+    # Detect whether exact condensation growth applies
+    cond_atoms = None
+    if not has_radical and linkage_type in ('ester', 'amide'):
+        cond_atoms = find_condensation_atoms(monomer_3d, linkage_type=linkage_type)
+    use_condensation = cond_atoms is not None
+
     # Load enzyme coordinates
     enzyme_coords = get_enzyme_coords(enzyme_pdb)
-    
-    # 3. Growth loop
-    for step in range(1, chain_length):
-        # Dynamically find the active tail oxygen
-        active_tail = find_active_tail(current, linkage_type=linkage_type)
-        
-        candidates = []
-        num_samples = config['growth'].get('rotation_samples', 36)
-        angles = np.linspace(0, 360, num_samples, endpoint=False)
-        
-        n_current = current.GetNumAtoms()
-        new_atoms_range = range(n_current, n_current + num_monomer_atoms)
-        
-        for angle in angles:
-            candidate = attach_at_angle(current, monomer_3d, angle, active_tail, monomer_head_idx,
-                                        linkage_type=linkage_type)
-            if candidate is not None:
-                if not check_clash(candidate, new_atoms_range, enzyme_coords, config):
-                    energy = score_energy(candidate)
-                    candidates.append((candidate, energy))
-                    
-        if not candidates:
-            logger.warning(f"Growth failed at step {step}: No clash-free conformations found.")
-            return None
-            
-        current = min(candidates, key=lambda x: x[1])[0]
+
+    num_samples = config['growth'].get('rotation_samples', 36)
+    angles = np.linspace(0, 360, num_samples, endpoint=False)
+
+    if use_condensation:
+        monomer_head_idx, _, _ = cond_atoms
+        # Each condensed unit contributes (num_monomer_atoms - 1) heavy atoms + 1 terminal -OH
+        current_monomers = max(
+            1, int(round((num_anchor_heavy - 1) / float(max(1, num_monomer_atoms - 1))))
+        )
+        steps_needed = max(0, chain_length - current_monomers)
+        for step in range(1, steps_needed + 1):
+            cur_cond = find_condensation_atoms(current, linkage_type=linkage_type)
+            if cur_cond is None:
+                # Fallback: locate any terminal carboxylic acid
+                acid_pat = Chem.MolFromSmarts('[CX3](=O)[OX2D1]')
+                acid_matches = current.GetSubstructMatches(acid_pat)
+                if not acid_matches:
+                    logger.warning(f"Condensation growth failed at step {step}: no terminal -COOH found.")
+                    return None
+                active_acyl_c, _, active_leaving_oh = acid_matches[-1]
+            else:
+                _, active_acyl_c, active_leaving_oh = cur_cond
+
+            n_current = current.GetNumAtoms()
+            new_atoms_range = range(n_current - 1, n_current - 1 + num_monomer_atoms)
+
+            candidates = []
+            for angle in angles:
+                candidate = attach_condensation_at_angle(
+                    current, monomer_3d, angle, active_acyl_c, active_leaving_oh,
+                    monomer_head_idx, linkage_type=linkage_type
+                )
+                if candidate is not None and not check_clash(candidate, new_atoms_range, enzyme_coords, config):
+                    candidates.append((candidate, score_energy(candidate)))
+
+            if not candidates:
+                logger.warning(f"Growth failed at step {step}: No clash-free conformations found.")
+                return None
+
+            current = min(candidates, key=lambda x: x[1])[0]
+    else:
+        # Legacy radical / generic path
+        monomer_head_idx, _ = find_heavy_linking_atoms(monomer_3d, linkage_type=linkage_type)
+        current_monomers = max(1, int(round(num_anchor_heavy / float(num_monomer_atoms))))
+        steps_needed = max(0, chain_length - current_monomers)
+        for step in range(1, steps_needed + 1):
+            active_tail = find_active_tail(current, linkage_type=linkage_type)
+            candidates = []
+            n_current = current.GetNumAtoms()
+            new_atoms_range = range(n_current, n_current + num_monomer_atoms)
+
+            for angle in angles:
+                candidate = attach_at_angle(current, monomer_3d, angle, active_tail, monomer_head_idx,
+                                            linkage_type=linkage_type)
+                if candidate is not None:
+                    if not check_clash(candidate, new_atoms_range, enzyme_coords, config):
+                        energy = score_energy(candidate)
+                        candidates.append((candidate, energy))
+
+            if not candidates:
+                logger.warning(f"Growth failed at step {step}: No clash-free conformations found.")
+                return None
+
+            current = min(candidates, key=lambda x: x[1])[0]
         
     # 4. Final sanitization and hydrogen restoration
     # Clean up any remaining radical electrons to prevent valency issues/implicit Hs
@@ -353,8 +528,8 @@ def validate_final_hydrogens(mol, enzyme_coords, num_anchor_heavy, threshold=1.2
         
         severe = dists[dists < 0.8]
         if len(severe) > 0:
-            logger.warning(f"Detected {len(severe)} SEVERE hydrogen clashes < 0.8A with the enzyme. "
-                           f"These will be resolved dynamically during OpenMM energy minimization in Phase 4.")
+            logger.warning(f"Detected {len(severe)} SEVERE hydrogen clashes < 0.8A with the enzyme (min dist: {np.min(dists):.2f} A). Rejecting pose.")
+            return False
             
         minor = dists[(dists >= 0.8) & (dists < threshold)]
         if len(minor) > 0:
